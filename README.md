@@ -1,22 +1,30 @@
-﻿<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg"><img src=".github/assets/banner-light.svg" alt="TwinTree: read-only filesystem tracking and reconciliation planning in Rust" width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg?v=r2"><img src=".github/assets/banner-light.svg?v=r2" alt="TwinTree: two trees, one next move. Rust filesystem tracking and reconciliation planning." width="100%"></picture>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/stats-dark.svg"><img src=".github/assets/stats-light.svg" alt="Two local directory roots, one atomic scan transaction, four CLI commands" width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/stats-dark.svg?v=r2"><img src=".github/assets/stats-light.svg?v=r2" alt="Two local roots; one atomic scan transaction; three states to reconcile; zero user-file writes." width="100%"></picture>
 
-TwinTree explores the part of a sync engine where distributed state meets the filesystem. Two directory trees change independently. The engine records what changed, detects conflicts, and plans the operations needed to bring them into agreement.
+Two folders change independently. Which version belongs where—and what should happen first?
 
-**Current stage: read-only tracking and planning.** Both roots are local directories; one simulates the remote side. TwinTree does not copy, overwrite, or delete user files.
+TwinTree is a **Rust filesystem tracker and reconciliation planner**. It combines content hashing, persistent observations, three-way conflict rules, and an operation dependency graph: the decision-making layer of a sync engine.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg"><img src=".github/assets/pipeline-light.svg" alt="01 / Pipeline: scan, record, reconcile, and preview a dependency-ordered operation graph" width="100%"></picture>
+**Read-only prototype.** Both roots are local directories; one stands in for a remote replica. TwinTree updates its own SQLite metadata, but never copies, overwrites, or deletes user files.
 
-Scan both roots, hash file contents with BLAKE3, and stream observations into SQLite. Compare complete scans across restarts, reconcile each path against an independent baseline, then build a dependency graph. Directory creation precedes child publication; child removal precedes parent removal. Concurrent edits and delete-versus-edit changes become conflicts.
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg?v=r2"><img src=".github/assets/pipeline-light.svg?v=r2" alt="Scan and hash both roots, commit observations to SQLite, reconcile with the baseline, preview an operation dependency graph." width="100%"></picture>
 
-The baseline starts empty and no command advances it yet. Repeated scans update observations, but `plan` still describes initial reconciliation. Proposed `CommitBaseline` operations do not update the database.
+Scan through directory handles, hash file contents with **BLAKE3**, and stream both observations into one **SQLite transaction**. A failed scan publishes neither side. Complete observations survive restarts; `status` reports the difference between the latest two scans.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/safety-dark.svg"><img src=".github/assets/safety-light.svg" alt="02 / Correctness: validate identities and visible mutations; publish both observations or neither" width="100%"></picture>
+`plan` compares each path with an independent baseline, then orders proposed operations by dependency. Parent creation precedes child publication; child removal precedes parent removal. `--json` includes dependencies and expected file states for inspection.
 
-Traversal opens descendants relative to directory handles and rejects encountered symbolic links, Windows reparse points, and special files. File checks compare identity and metadata before and after hashing. Root identities persist across restarts: Unix device/inode pairs or Windows volume and 128-bit file IDs. Replacement roots fail the scan.
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/reconcile-dark.svg?v=r2"><img src=".github/assets/reconcile-light.svg?v=r2" alt="Three-way rule examples: local-only edits upload, remote-only edits download, concurrent edits conflict. Current CLI baseline remains empty." width="100%"></picture>
 
-Both observations commit in one SQLite transaction. Any scan error rolls back the transaction, preserving the previous complete observations. A process lock prevents concurrent TwinTree access to the same database. Overlapping roots and metadata inside either root are rejected.
+An observation says what was seen. A baseline says what both sides previously agreed on. Keeping those concepts separate makes concurrent edits and delete-versus-edit changes explicit conflicts, rather than silently choosing a winner.
+
+**The CLI baseline currently starts empty and stays empty.** These rules are implemented and tested, but repeated CLI plans still describe initial reconciliation. Proposed `CommitBaseline` nodes are previews, not database updates.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/safety-dark.svg?v=r2"><img src=".github/assets/safety-light.svg?v=r2" alt="Validate identities, stage observations, publish both together. Scan errors roll back both observations." width="100%"></picture>
+
+Persisted root identities, a database process lock, overlap checks, and handle-relative traversal protect the recorded state. Traversal rejects encountered links and special files; before/after file checks detect visible identity or metadata changes during hashing.
+
+This is **not an atomic filesystem snapshot**. Platform and mutation-detection limits are documented below, alongside the current Windows test failures. A verified executor, durable journal, crash recovery, and baseline advancement are the next stage.
 
 <details>
 <summary><b>Run it locally</b></summary>
@@ -84,7 +92,7 @@ Scan ingestion and CLI change reports stream through SQLite. Traversal retains h
 
 Tests cover restart persistence, transaction rollback, root replacement, deterministic file and directory mutations, locking, conflict rules, and graph ordering. Fault hooks inject scan errors without timing sleeps. Unix tests include symlinks, FIFOs, native filenames, and inaccessible directories. Windows access-denial tests use temporary ACLs.
 
-The latest local Linux/WSL validation passed 25 tests, formatting, and Clippy. Native Windows execution remains unverified locally. The [CI workflow](.github/workflows/ci.yml) is configured to run formatting, Clippy, and tests on Ubuntu and Windows; this does not establish a successful remote run.
+The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, and tests on Ubuntu and Windows. The Windows hardening suite currently has failures around directory mutation detection and the ACL test setup; cross-platform validation is not complete. Check the [latest runs](https://github.com/OnsKoukiPro/TwinTree/actions) for current results.
 
 </details>
 
