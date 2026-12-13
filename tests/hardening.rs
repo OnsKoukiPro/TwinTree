@@ -90,36 +90,67 @@ fn replacing_same_length_file_after_open_is_rejected() {
 }
 
 #[test]
-fn mutation_after_hash_and_directory_replacement_are_rejected() {
-    for directory in [false, true] {
-        let (temp, mut store) = setup();
-        store.record_scan().unwrap();
-        store.record_scan().unwrap();
-        let mut injected = false;
-        let result = store.record_scan_with_hook(|side, point, path| {
-            if side != "remote" {
-                return Ok(());
-            }
-            if !directory && point == ScanPoint::AfterRead && path == Path::new("folder/file") {
-                fs::write(temp.path().join("remote/folder/file"), b"modified")?;
-                injected = true;
-            }
-            if directory
-                && point == ScanPoint::BeforeDirectoryValidation
-                && path == Path::new("folder")
-            {
-                fs::rename(
-                    temp.path().join("remote/folder"),
-                    temp.path().join("old-folder"),
-                )?;
-                fs::create_dir(temp.path().join("remote/folder"))?;
-                injected = true;
-            }
-            Ok(())
-        });
-        assert!(injected && result.is_err());
-        assert!(store.changes().unwrap().is_empty());
+fn mutation_after_hash_is_rejected() {
+    let (temp, mut store) = setup();
+    store.record_scan().unwrap();
+    store.record_scan().unwrap();
+    let mut injected = false;
+    let result = store.record_scan_with_hook(|side, point, path| {
+        if side == "remote" && point == ScanPoint::AfterRead && path == Path::new("folder/file") {
+            fs::write(temp.path().join("remote/folder/file"), b"modified")?;
+            injected = true;
+        }
+        Ok(())
+    });
+    assert!(injected, "file mutation hook was not reached");
+    let error = result.expect_err("scan accepted a file mutation after hashing");
+    assert!(
+        error.to_string().contains("File changed during scan"),
+        "{error:#}"
+    );
+    assert!(store.changes().unwrap().is_empty());
+}
+
+#[test]
+fn directory_replacement_is_rejected_or_prevented() {
+    let (temp, mut store) = setup();
+    store.record_scan().unwrap();
+    store.record_scan().unwrap();
+    let folder = temp.path().join("remote/folder");
+    let displaced = temp.path().join("old-folder");
+    let mut attempted = false;
+    let result = store.record_scan_with_hook(|side, point, path| {
+        if side == "remote"
+            && point == ScanPoint::BeforeDirectoryValidation
+            && path == Path::new("folder")
+        {
+            attempted = true;
+            fs::rename(&folder, &displaced)?;
+            fs::create_dir(&folder)?;
+        }
+        Ok(())
+    });
+    assert!(attempted, "directory mutation hook was not reached");
+    let error = result.expect_err("directory replacement must fail or abort the scan");
+    #[cfg(unix)]
+    assert!(error.to_string().contains("Directory"), "{error:#}");
+    #[cfg(windows)]
+    {
+        // cap-std opens directories without FILE_SHARE_DELETE on Windows.
+        // The OS prevents the rename while the traversal holds that directory open.
+        let io_error = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(
+            io_error.raw_os_error(),
+            Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+            "{error:#}"
+        );
+        assert!(!displaced.exists());
+        assert_eq!(fs::read(folder.join("file")).unwrap(), b"original");
+        // Traversal must release its handles even when the hook fails.
+        fs::rename(&folder, &displaced).unwrap();
+        fs::rename(&displaced, &folder).unwrap();
     }
+    assert!(store.changes().unwrap().is_empty());
 }
 
 #[test]
@@ -298,8 +329,8 @@ fn inaccessible_directory_is_an_error() -> Result<()> {
             let _ = Command::new("icacls")
                 .arg(&self.path)
                 .arg("/remove:d")
-                .arg(&self.sid)
-                .status();
+                .arg(format!("*{}", self.sid))
+                .output();
         }
     }
     let restore = Restore {
@@ -309,7 +340,7 @@ fn inaccessible_directory_is_an_error() -> Result<()> {
     let result = Command::new("icacls")
         .arg(&denied)
         .arg("/deny")
-        .arg(format!("{sid}:(RD)"))
+        .arg(format!("*{sid}:(RD)"))
         .output()?;
     anyhow::ensure!(result.status.success(), "icacls failed: {:?}", result);
     assert!(twintree::scan(temp.path()).is_err());
