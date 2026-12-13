@@ -427,11 +427,12 @@ fn encode(path: &Path) -> Vec<u8> {
 #[cfg(windows)]
 fn decode(bytes: Vec<u8>) -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
-    ensure!(bytes.len() % 2 == 0, "Invalid Windows path encoding");
+    let (units, remainder) = bytes.as_chunks::<2>();
+    ensure!(remainder.is_empty(), "Invalid Windows path encoding");
     Ok(OsString::from_wide(
-        &bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        &units
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
             .collect::<Vec<_>>(),
     )
     .into())
