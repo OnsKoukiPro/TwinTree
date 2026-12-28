@@ -47,6 +47,14 @@ enum Command {
     ShowExecution {
         id: i64,
     },
+    /// Remove a completed execution's staging link, or resume cleanup (Unix only).
+    CleanupExecution {
+        id: i64,
+    },
+    /// Inspect the durable staging cleanup state.
+    ShowCleanup {
+        id: i64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -87,6 +95,13 @@ fn main() -> Result<()> {
         }
         Command::ShowExecution { id } => {
             println!("{}", Store::open(&cli.database)?.execution_state(id)?);
+        }
+        Command::CleanupExecution { id } => {
+            Store::open(&cli.database)?.cleanup_execution(id)?;
+            println!("Staging cleanup for plan {id} completed.");
+        }
+        Command::ShowCleanup { id } => {
+            println!("{}", Store::open(&cli.database)?.cleanup_state(id)?);
         }
         Command::Plan { json } => {
             let graph = Store::open(&cli.database)?.operation_graph()?;

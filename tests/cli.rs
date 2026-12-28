@@ -115,6 +115,13 @@ fn explicit_execution_publishes_once_and_advances_baseline() {
         "done"
     );
     run(&["execute-new-file", "1"]);
+    run(&["cleanup-execution", "1"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["show-cleanup", "1"]).stdout).trim(),
+        "done"
+    );
+    run(&["cleanup-execution", "1"]);
+    assert!(!directory.path().join("remote/.twintree-stage-1-0").exists());
     assert_eq!(
         fs::read(directory.path().join("remote/file")).unwrap(),
         b"original"

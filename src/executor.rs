@@ -14,8 +14,8 @@ use std::{
 
 pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 4 {
-        return Ok(());
+    if version >= 4 {
+        return crate::cleanup::migrate(connection);
     }
     ensure!(version == 3, "Unsupported executor database version");
     let tx = connection.transaction()?;
@@ -28,7 +28,7 @@ pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
         PRAGMA user_version=4;",
     )?;
     tx.commit()?;
-    Ok(())
+    crate::cleanup::migrate(connection)
 }
 
 /// Deterministic boundaries include partial writes and an uncommitted baseline.
@@ -343,7 +343,7 @@ fn verify(file: &mut std::fs::File, expected: &Entry) -> Result<()> {
     Ok(())
 }
 
-fn sync_directory(dir: &cap_std::fs::Dir) -> Result<()> {
+pub(crate) fn sync_directory(dir: &cap_std::fs::Dir) -> Result<()> {
     // Capability directory handles can use O_PATH on Linux, which cannot fsync.
     // Open a readable descriptor relative to the retained directory instead.
     dir.open(".")?
@@ -352,7 +352,7 @@ fn sync_directory(dir: &cap_std::fs::Dir) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn file_identity(file: &std::fs::File) -> Result<Vec<u8>> {
+pub(crate) fn file_identity(file: &std::fs::File) -> Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     let mut identity = metadata.dev().to_le_bytes().to_vec();
@@ -360,7 +360,7 @@ fn file_identity(file: &std::fs::File) -> Result<Vec<u8>> {
     Ok(identity)
 }
 #[cfg(not(unix))]
-fn file_identity(_: &std::fs::File) -> Result<Vec<u8>> {
+pub(crate) fn file_identity(_: &std::fs::File) -> Result<Vec<u8>> {
     anyhow::bail!("Execution identity is unsupported on this platform")
 }
 
@@ -375,12 +375,22 @@ pub(crate) fn is_artifact(
     if side != "remote" {
         return Ok(false);
     }
-    let mut statement = connection.prepare("SELECT identity FROM executions WHERE stage=?1")?;
+    if crate::cleanup::is_artifact(connection, root, path)? {
+        return Ok(true);
+    }
+    let mut statement = connection.prepare(
+        "SELECT e.identity,c.state FROM executions e LEFT JOIN cleanups c ON c.plan=e.plan WHERE e.stage=?1",
+    )?;
     let mut rows = statement.query([encode(path)])?;
     let Some(row) = rows.next()? else {
         return Ok(false);
     };
     let identity: Option<Vec<u8>> = row.get(0)?;
+    let cleanup: Option<String> = row.get(1)?;
+    ensure!(
+        cleanup.as_deref() != Some("done"),
+        "Staging name reappeared after cleanup; preserved"
+    );
     let identity = identity.context("Unclaimed staging artifact requires inspection")?;
     let (_, _, dir) = scanner::open_root(root)?;
     let file = scanner::open_file(&dir, path)?;
@@ -712,7 +722,7 @@ mod tests {
         let before = store.load_plan(plan)?.graph.to_json()?;
         store
             .connection
-            .execute_batch("DROP TABLE executions; PRAGMA user_version=3;")?;
+            .execute_batch("DROP TABLE cleanups; DROP TABLE executions; PRAGMA user_version=3;")?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;
         assert_eq!(store.load_plan(plan)?.graph.to_json()?, before);
@@ -737,6 +747,9 @@ mod windows_tests {
         let plan = store.save_plan()?.id;
         let error = store.execute_new_file(plan).unwrap_err();
         assert!(error.to_string().contains("Unix directory durability"));
+        let error = store.cleanup_execution(plan).unwrap_err();
+        assert!(error.to_string().contains("Unix directory durability"));
+        assert!(store.cleanup_state(plan).is_err());
         assert_eq!(std::fs::read_dir(remote)?.count(), 0);
         Ok(())
     }

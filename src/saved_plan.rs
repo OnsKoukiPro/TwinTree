@@ -253,7 +253,7 @@ mod tests {
         let (dir, store, _) = fixture();
         let before = store.operation_graph()?.to_json()?;
         store.connection.execute_batch(
-            "DROP TABLE executions; DROP TABLE plan_dependencies; DROP TABLE plan_nodes; DROP TABLE plan_inputs;
+            "DROP TABLE cleanups; DROP TABLE executions; DROP TABLE plan_dependencies; DROP TABLE plan_nodes; DROP TABLE plan_inputs;
              DROP TABLE plans; PRAGMA user_version=2;",
         )?;
         drop(store);

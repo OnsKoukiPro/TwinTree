@@ -58,6 +58,8 @@ Add or edit files in either directory, then run `scan` again. The first scan rep
 | `validate-plan ID` | Reject changed baseline, changed roots, or changed filesystem contents |
 | `execute-new-file ID` | Execute or resume one new top-level local-to-remote file on Unix |
 | `show-execution ID` | Inspect durable state: `intent`, `staged`, `published`, or `done` |
+| `cleanup-execution ID` | Remove a completed execution's staging link, or resume interrupted cleanup on Unix |
+| `show-cleanup ID` | Inspect cleanup state: `intent`, `ready`, `deleting`, or `done` |
 
 The default database is `.twintree/state.sqlite`. Place `--database PATH` before the subcommand to choose another location outside both roots:
 
@@ -66,7 +68,7 @@ cargo run --locked -- --database ./metadata/state.sqlite init --local ./device -
 cargo run --locked -- --database ./metadata/state.sqlite scan
 ```
 
-Native paths preserve Unix bytes or Windows UTF-16, including filenames that are not valid UTF-8. Keep a database on the operating system that created it. Database format 4 adds an execution journal. Opening a version 2 or 3 database automatically applies the required transactional migrations, preserving observations and saved plans. Version 1 databases need a fresh initialization.
+Native paths preserve Unix bytes or Windows UTF-16, including filenames that are not valid UTF-8. Keep a database on the operating system that created it. Database format 5 adds a cleanup journal alongside the execution journal. Opening a version 2, 3, or 4 database automatically applies the required transactional migrations, preserving observations, saved plans, and executions. Version 1 databases need a fresh initialization.
 
 Saving uses recorded observations, so a saved plan can already be stale. Validation checks live contents without publishing a scan or advancing the baseline. It is a point-in-time check, not an atomic snapshot or permission to skip future execution checks. Operation identity is the pair `(plan_id, node_id)`. The JSON `executable: false` field still denotes a preview, not general executor support. Only the explicit `execute-new-file` command accepts the narrow operation sequence described below. Saved plans are retained indefinitely; storage grows with saved graphs and input snapshots.
 
@@ -92,7 +94,20 @@ The journal records intent before staging. A private staging file is created on 
 
 This command accepts only a three-node graph: stage a new file remotely, publish it, then commit its baseline. Nested paths, directories, downloads, overwrites, deletions, conflicts, and multi-file plans are rejected before journaling. Existing directory assumptions are not executed. Unix filesystems must support hard links and directory `fsync`; copied files use mode `0600`. Native Windows execution remains future work.
 
-Staging links named `.twintree-stage-PLAN-NODE` remain in the remote root as recovery artifacts, including after completion. Store scans and saved-plan validation exclude only journal-owned artifact identities. The standalone collecting `scan()` API includes these files. Replaced artifacts fail scans rather than hiding unrelated content. Artifact cleanup is not implemented; do not edit these reserved files. Retained links can keep file data allocated after the destination name is removed.
+Staging links named `.twintree-stage-PLAN-NODE` remain in the remote root as recovery artifacts until explicit cleanup. Store scans and saved-plan validation exclude only journal-owned artifact identities. The standalone collecting `scan()` API includes these artifacts. Replaced artifacts fail scans rather than hiding unrelated content. Retained links can keep file data allocated after the destination name is removed.
+
+After execution reaches `done`, remove its staging link explicitly:
+
+```sh
+cargo run --locked -- cleanup-execution 1
+cargo run --locked -- show-cleanup 1
+```
+
+Cleanup creates `.twintree-cleanup-PLAN` in the remote root, owned by the current user with mode `0700`. It records the directory identity, moves the staging link into that directory, verifies the moved inode, and flushes both directories. It journals `deleting` before unlinking, flushes again, then records cleanup completion. Repeat the command after interruption. Execution completion and cleanup completion remain separate; cleanup does not modify the baseline or require the published destination to remain present.
+
+The empty private directory remains journaled after cleanup. Removing it would introduce another pathname replacement race. Store scans exclude the verified directory and its owned staging link during recovery; unexpected entries, replaced directories, and reappearing staging names fail scans. Do not edit reserved artifacts. Cleanup relies on private-directory isolation: other processes running as the same user, privileged processes, or writers bypassing filesystem permissions must not modify these directories. Identity checks detect observed replacements; they do not provide an atomic conditional unlink against such writers.
+
+A crash after creating a cleanup directory but before recording its identity leaves an unclaimed directory. Recovery preserves it and stops for inspection. Unexpected files are preserved, including a staging-name replacement captured by the move. Missing artifacts before the durable `deleting` state require inspection. An already-unlinked staging link in `deleting` can safely finish recovery.
 
 A crash between filesystem creation and recording the staging identity leaves an unclaimed artifact. Recovery stops and preserves it for inspection. Missing or replaced artifacts also require inspection. Automatic recovery is tested at named fault boundaries; arbitrary power-loss behavior depends on filesystem and storage durability. Concurrent external edits can still occur between checks: this is not an atomic snapshot of either root.
 
@@ -110,6 +125,7 @@ A crash between filesystem creation and recording the staging identity leaves an
 | [src/planner.rs](src/planner.rs) | Operation dependencies and cycle detection |
 | [src/saved_plan.rs](src/saved_plan.rs) | Durable plan storage, schema migration, and stale-input validation |
 | [src/executor.rs](src/executor.rs) | Narrow file executor, durable journal, identity checks, and restart recovery |
+| [src/cleanup.rs](src/cleanup.rs) | Private staging quarantine, durable cleanup journal, and restart recovery |
 | [tests/](tests/) | CLI, persistence, tracking, and filesystem failure tests |
 | [examples/scan_stress.rs](examples/scan_stress.rs) | Large-tree scan fixture and timing harness |
 
@@ -132,7 +148,9 @@ Scan ingestion and CLI change reports stream through SQLite. Traversal retains h
 
 Tests cover restart persistence, transaction rollback, root replacement, deterministic file and directory mutations, locking, conflict rules, and graph ordering. Saved-plan tests cover migration, stale inputs, native paths, failed save boundaries, and process exit before commit. Executor tests interrupt partial copies, publication, and baseline transactions, then reopen the database and resume. Separate child processes terminate without running destructors at each named execution boundary. Mutation tests cover changed sources, destination races, replaced roots, and staging collisions. Fault hooks inject errors without timing sleeps. Unix tests include symlinks, FIFOs, native filenames, and inaccessible directories. Windows access-denial tests use temporary ACLs.
 
-The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, and tests on Ubuntu and Windows. Native Windows verification of this executor milestone remains pending. Windows tests check that execution is rejected before writes; execution recovery tests run on Unix. Check the [latest runs](https://github.com/OnsKoukiPro/TwinTree/actions) for current results.
+Cleanup tests interrupt quarantine, unlink, directory flushes, and journal completion using both injected errors and abrupt child-process exits. They cover repeated recovery, unclaimed directories, foreign replacements, changed permissions, unexpected children, format-4 migration, and reclaiming the last staging link after destination deletion.
+
+The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, and tests on Ubuntu and Windows. Native Windows verification of this executor and cleanup milestone remains pending. Windows tests check that execution and cleanup are rejected before writes; execution and cleanup recovery tests run on Unix. Check the [latest runs](https://github.com/OnsKoukiPro/TwinTree/actions) for current results.
 
 </details>
 
@@ -141,6 +159,6 @@ The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, and tests o
 
 Filesystem traversal is not an atomic snapshot. A completed child can change before the whole scan finishes. Root parent paths must be trusted. Mount changes, inode reuse, restored timestamps, and filesystem behavior limit mutation detection. Unsupported Windows file-ID queries fail the scan. Deep trees can exhaust handles; such failures publish neither observation.
 
-Next steps include safe artifact cleanup, Windows directory durability, nested paths, and broader graph execution. Overwrites and deletions need recovery guarantees before implementation. HTTP remote services, filesystem watchers, conflict resolution commands, and million-file performance validation remain future work.
+Next steps include Windows directory durability, nested paths, and broader graph execution. Cleanup currently retains an empty private directory per execution. Overwrites and deletions need recovery guarantees before implementation. HTTP remote services, filesystem watchers, conflict resolution commands, and million-file performance validation remain future work.
 
 </details>
