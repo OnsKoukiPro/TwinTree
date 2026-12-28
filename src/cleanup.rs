@@ -14,7 +14,13 @@ use std::path::Path;
 
 pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 6 {
+        return Ok(());
+    }
     if version == 5 {
+        let tx = connection.transaction()?;
+        tx.execute_batch("ALTER TABLE executions ADD COLUMN destination TEXT NOT NULL DEFAULT 'remote' CHECK(destination IN ('local','remote')); PRAGMA user_version=6;")?;
+        tx.commit()?;
         return Ok(());
     }
     ensure!(version == 4, "Unsupported cleanup database version");
@@ -27,7 +33,7 @@ pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
         PRAGMA user_version=5;",
     )?;
     tx.commit()?;
-    Ok(())
+    migrate(connection)
 }
 
 /// Fault boundaries cover directory ownership, quarantine, unlink, and completion.
@@ -85,14 +91,16 @@ impl Store {
         );
         let stage_identity = stage_identity.context("Missing staging identity")?;
         let directory = std::path::PathBuf::from(format!(".twintree-cleanup-{plan}"));
-        let (_, remote) = self.roots()?;
-        let (_, _, root) = scanner::open_root(&remote)?;
+        let side = self.execution_destination(plan)?;
+        let (local, remote) = self.roots()?;
+        let root_path = if side == "local" { local } else { remote };
+        let (_, _, root) = scanner::open_root(&root_path)?;
         let root_identity: Vec<u8> = self.connection.query_row(
-            "SELECT identity FROM roots WHERE side='remote'",
-            [],
+            "SELECT identity FROM roots WHERE side=?1",
+            [&side],
             |r| r.get(0),
         )?;
-        check_root(&remote, &root, &root_identity)?;
+        check_root(&root_path, &root, &root_identity)?;
         let exists: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM cleanups WHERE plan=?1)",
             [plan],
@@ -133,13 +141,13 @@ impl Store {
         };
         let identity = file_identity(&private.try_clone()?.into_std_file())?;
         hook(CleanupPoint::DirectoryReady)?;
-        check_root(&remote, &root, &root_identity)?;
+        check_root(&root_path, &root, &root_identity)?;
         open_private(&root, &directory, &identity)?;
         check_contents(&private, &stage_identity)?;
         if state == "ready" {
             if !has_name(&private, Path::new("stage"))? {
                 hook(CleanupPoint::BeforeMove)?;
-                check_root(&remote, &root, &root_identity)?;
+                check_root(&root_path, &root, &root_identity)?;
                 open_private(&root, &directory, &identity)?;
                 check_contents(&private, &stage_identity)?;
                 let file = scanner::open_file(&root, &stage)?;
@@ -169,7 +177,7 @@ impl Store {
             hook(CleanupPoint::Deleting)?;
         }
         hook(CleanupPoint::BeforeUnlink)?;
-        check_root(&remote, &root, &root_identity)?;
+        check_root(&root_path, &root, &root_identity)?;
         open_private(&root, &directory, &identity)?;
         check_contents(&private, &stage_identity)?;
         if has_name(&private, Path::new("stage"))? {
@@ -181,7 +189,7 @@ impl Store {
         sync_directory(&private)?;
         sync_directory(&root)?;
         hook(CleanupPoint::DirectoryFlushed)?;
-        check_root(&remote, &root, &root_identity)?;
+        check_root(&root_path, &root, &root_identity)?;
         open_private(&root, &directory, &identity)?;
         check_contents(&private, &stage_identity)?;
         ensure!(
@@ -271,14 +279,19 @@ fn check_contents(private: &Dir, identity: &[u8]) -> Result<()> {
 
 /// Exclude only verified directories and their one owned artifact. Never hide
 /// unclaimed directories, unexpected children, links, or identity replacements.
-pub(crate) fn is_artifact(connection: &Connection, root: &Path, path: &Path) -> Result<bool> {
+pub(crate) fn is_artifact(
+    connection: &Connection,
+    root: &Path,
+    side: &str,
+    path: &Path,
+) -> Result<bool> {
     let Some(first) = path.components().next() else {
         return Ok(false);
     };
     let name = Path::new(first.as_os_str());
     let row: Option<(Option<Vec<u8>>, Vec<u8>, String)> = connection.query_row(
         "SELECT c.identity,e.identity,c.state FROM cleanups c JOIN executions e ON e.plan=c.plan
-         WHERE c.directory=?1", [encode(name)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+         WHERE c.directory=?1 AND e.destination=?2", params![encode(name), side], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((identity, stage_identity, state)) = row else {
         return Ok(false);
     };
@@ -324,10 +337,21 @@ mod tests {
     ];
 
     fn fixture() -> Result<(TempDir, Store, i64)> {
+        fixture_direction(false)
+    }
+
+    fn fixture_direction(download: bool) -> Result<(TempDir, Store, i64)> {
         let dir = TempDir::new()?;
         fs::create_dir(dir.path().join("local"))?;
         fs::create_dir(dir.path().join("remote"))?;
-        fs::write(dir.path().join("local/file"), b"owned contents")?;
+        fs::write(
+            dir.path().join(if download {
+                "remote/file"
+            } else {
+                "local/file"
+            }),
+            b"owned contents",
+        )?;
         let mut store = Store::initialize(
             &dir.path().join("state.db"),
             &dir.path().join("local"),
@@ -340,14 +364,15 @@ mod tests {
     }
 
     fn completed(dir: &TempDir, store: &mut Store, plan: i64) -> Result<()> {
+        let destination = dir.path().join(store.execution_destination(plan)?);
         assert_eq!(store.cleanup_state(plan)?, "done");
         assert_eq!(store.execution_state(plan)?, "done");
-        assert!(!dir.path().join("remote/.twintree-stage-1-0").exists());
-        let private = dir.path().join("remote/.twintree-cleanup-1");
+        assert!(!destination.join(".twintree-stage-1-0").exists());
+        let private = destination.join(".twintree-cleanup-1");
         assert_eq!(fs::read_dir(&private)?.count(), 0);
         assert_eq!(fs::metadata(private)?.mode() & 0o777, 0o700);
-        assert_eq!(fs::read(dir.path().join("remote/file"))?, b"owned contents");
-        assert_eq!(fs::metadata(dir.path().join("remote/file"))?.nlink(), 1);
+        assert_eq!(fs::read(destination.join("file"))?, b"owned contents");
+        assert_eq!(fs::metadata(destination.join("file"))?.nlink(), 1);
         store.cleanup_execution(plan)?;
         store.execute_new_file(plan)?;
         assert_eq!(store.record_scan()?, (1, 1));
@@ -358,8 +383,11 @@ mod tests {
 
     #[test]
     fn errors_at_each_boundary_resume() -> Result<()> {
-        for target in POINTS {
-            let (dir, mut store, plan) = fixture()?;
+        for (download, target) in [false, true]
+            .into_iter()
+            .flat_map(|d| POINTS.iter().map(move |p| (d, p)))
+        {
+            let (dir, mut store, plan) = fixture_direction(download)?;
             let mut hit = false;
             assert!(
                 store
@@ -406,8 +434,12 @@ mod tests {
 
     #[test]
     fn process_exit_at_each_boundary_recovers() -> Result<()> {
-        for index in 0..=POINTS.len() {
-            let (dir, store, plan) = fixture()?;
+        for (download, index) in [false, true]
+            .into_iter()
+            .flat_map(|d| (0..=POINTS.len()).map(move |i| (d, i)))
+        {
+            let (dir, store, plan) = fixture_direction(download)?;
+            let destination = dir.path().join(store.execution_destination(plan)?);
             drop(store);
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "cleanup::tests::interrupted_cleanup_child"])
@@ -420,8 +452,8 @@ mod tests {
                 assert!(store.cleanup_execution(plan).is_err());
                 assert!(store.record_scan().is_err());
                 assert_eq!(store.cleanup_state(plan)?, "intent");
-                assert!(dir.path().join("remote/.twintree-stage-1-0").is_file());
-                assert!(dir.path().join("remote/.twintree-cleanup-1").is_dir());
+                assert!(destination.join(".twintree-stage-1-0").is_file());
+                assert!(destination.join(".twintree-cleanup-1").is_dir());
             } else {
                 store.cleanup_execution(plan)?;
                 completed(&dir, &mut store, plan)?;
@@ -432,9 +464,12 @@ mod tests {
 
     #[test]
     fn replacements_and_unexpected_entries_are_preserved() -> Result<()> {
-        for mutation in 0..8 {
-            let (dir, mut store, plan) = fixture()?;
-            let remote = dir.path().join("remote");
+        for (download, mutation) in [false, true]
+            .into_iter()
+            .flat_map(|d| (0..8).map(move |m| (d, m)))
+        {
+            let (dir, mut store, plan) = fixture_direction(download)?;
+            let remote = dir.path().join(store.execution_destination(plan)?);
             let private = remote.join(".twintree-cleanup-1");
             let stage = remote.join(".twintree-stage-1-0");
             let boundary = match mutation {
@@ -547,7 +582,7 @@ mod tests {
         let (dir, store, plan) = fixture()?;
         store
             .connection
-            .execute_batch("DROP TABLE cleanups; PRAGMA user_version=4;")?;
+            .execute_batch("DROP TABLE cleanups; ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=4;")?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;
         assert_eq!(store.execution_state(plan)?, "done");

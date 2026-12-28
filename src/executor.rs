@@ -1,4 +1,4 @@
-//! Narrow, fail-closed executor for one top-level local-to-remote file creation.
+//! Narrow, fail-closed executor for one top-level file creation in either direction.
 //! Journal commits precede mutations. Publication uses a no-replace hard link.
 use crate::{
     Entry, Store, decode, encode,
@@ -73,11 +73,18 @@ impl Store {
         let saved = self.load_plan(plan)?;
         let nodes = saved.graph.ordered()?;
         ensure!(nodes.len() == 3, "Executor requires exactly one new file");
+        let destination_side = match nodes[0].operation {
+            Operation::StageFile(side) => side,
+            _ => anyhow::bail!("Executor requires a file staging operation"),
+        };
+        let side = match destination_side {
+            Side::Local => "local",
+            Side::Remote => "remote",
+        };
         ensure!(
-            nodes[0].operation == Operation::StageFile(Side::Remote)
-                && nodes[1].operation == Operation::PublishFile(Side::Remote)
+            nodes[1].operation == Operation::PublishFile(destination_side)
                 && nodes[2].operation == Operation::CommitBaseline,
-            "Only local-to-remote file creation is supported"
+            "Only single-file creation is supported"
         );
         let path = &nodes[0].path;
         let mut components = path.components();
@@ -85,8 +92,8 @@ impl Store {
             matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
             "Executor requires a top-level file"
         );
-        let expected = nodes[0]
-            .expected_local
+        let expected = expectations(nodes[0], destination_side)
+            .0
             .as_ref()
             .context("Missing source expectation")?;
         ensure!(
@@ -95,8 +102,8 @@ impl Store {
         );
         ensure!(
             nodes.iter().all(|n| n.path == *path
-                && n.expected_local.as_ref() == Some(expected)
-                && n.expected_remote.is_none()),
+                && expectations(n, destination_side).0.as_ref() == Some(expected)
+                && expectations(n, destination_side).1.is_none()),
             "Inconsistent file plan"
         );
         let existing: i64 = self.connection.query_row(
@@ -115,12 +122,12 @@ impl Store {
             let stage = std::path::PathBuf::from(format!(".twintree-stage-{plan}-{}", nodes[0].id));
             ensure!(stage != *path, "Destination collides with staging name");
             self.connection.execute(
-                "INSERT INTO executions VALUES (?1,?2,?3,?4,NULL,'intent')",
+                "INSERT INTO executions (plan,node,path,stage,identity,state,destination) VALUES (?1,?2,?3,?4,NULL,'intent',?5)",
                 params![
                     plan,
                     i64::try_from(nodes[0].id)?,
                     encode(path),
-                    encode(&stage)
+                    encode(&stage), side
                 ],
             )?;
             hook(ExecutePoint::Intent)?;
@@ -132,6 +139,10 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
         ensure!(decode(stored_path)? == *path, "Journal path mismatch");
+        ensure!(
+            self.execution_destination(plan)? == side,
+            "Journal direction mismatch"
+        );
         let stage = decode(stage)?;
         ensure!(
             stage == Path::new(&format!(".twintree-stage-{plan}-{}", nodes[0].id)),
@@ -150,15 +161,19 @@ impl Store {
             "Baseline already contains destination"
         );
         let (local, remote) = self.roots()?;
-        let (_, _, source_dir) = scanner::open_root(&local)?;
-        let (_, _, destination_dir) = scanner::open_root(&remote)?;
-        self.check_execution_roots(&local, &remote, &source_dir, &destination_dir)?;
-        let mut source = scanner::open_file(&source_dir, path)?;
+        let (_, _, local_dir) = scanner::open_root(&local)?;
+        let (_, _, remote_dir) = scanner::open_root(&remote)?;
+        let (source_dir, destination_dir) = match destination_side {
+            Side::Remote => (&local_dir, &remote_dir),
+            Side::Local => (&remote_dir, &local_dir),
+        };
+        self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
+        let mut source = scanner::open_file(source_dir, path)?;
         let source_stamp = scanner::stamp(&source)?;
         verify(&mut source, expected)?;
         let mut stage_file = match identity {
             Some(ref identity) => {
-                let file = scanner::open_file(&destination_dir, &stage)?;
+                let file = scanner::open_file(destination_dir, &stage)?;
                 ensure!(
                     file_identity(&file)? == *identity,
                     "Staging identity changed; preserve artifact for inspection"
@@ -175,7 +190,7 @@ impl Store {
                 }
                 let file = destination_dir.open_with(&stage, &options)
                     .context("Staging name already exists or cannot be created; preserve existing artifact")?.into_std();
-                sync_directory(&destination_dir)?;
+                sync_directory(destination_dir)?;
                 hook(ExecutePoint::UnclaimedStage)?;
                 self.connection.execute(
                     "UPDATE executions SET identity=?1 WHERE plan=?2",
@@ -219,7 +234,7 @@ impl Store {
             }
             verify(&mut writable, expected)?;
             writable.sync_all()?;
-            sync_directory(&destination_dir)?;
+            sync_directory(destination_dir)?;
             hook(ExecutePoint::StageFlushed)?;
             self.connection
                 .execute("UPDATE executions SET state='staged' WHERE plan=?1", [plan])?;
@@ -231,15 +246,15 @@ impl Store {
             source_stamp == scanner::stamp(&source)?,
             "Source changed during execution"
         );
-        let mut named_source = scanner::open_file(&source_dir, path)?;
+        let mut named_source = scanner::open_file(source_dir, path)?;
         ensure!(
             source_stamp == scanner::stamp(&named_source)?,
             "Source was replaced"
         );
         verify(&mut named_source, expected)?;
-        self.check_execution_roots(&local, &remote, &source_dir, &destination_dir)?;
+        self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
         // A prior publication is ours only when it still names the staged inode.
-        match scanner::open_file(&destination_dir, path) {
+        match scanner::open_file(destination_dir, path) {
             Ok(mut destination) => {
                 ensure!(
                     file_identity(&destination)? == file_identity(&stage_file)?,
@@ -248,39 +263,39 @@ impl Store {
                 verify(&mut destination, expected)?;
             }
             Err(_) if state == "staged" => {
-                let named_stage = scanner::open_file(&destination_dir, &stage)?;
+                let named_stage = scanner::open_file(destination_dir, &stage)?;
                 ensure!(
                     file_identity(&named_stage)? == file_identity(&stage_file)?,
                     "Staging name replaced"
                 );
                 destination_dir
-                    .hard_link(&stage, &destination_dir, path)
+                    .hard_link(&stage, destination_dir, path)
                     .context("No-replace publication failed")?;
                 hook(ExecutePoint::Linked)?;
             }
             Err(error) => return Err(error.context("Published destination disappeared")),
         }
         stage_file.sync_all()?;
-        sync_directory(&destination_dir)?;
+        sync_directory(destination_dir)?;
         hook(ExecutePoint::Published)?;
         self.connection.execute(
             "UPDATE executions SET state='published' WHERE plan=?1",
             [plan],
         )?;
         hook(ExecutePoint::Recorded)?;
-        let mut destination = scanner::open_file(&destination_dir, path)?;
+        let mut destination = scanner::open_file(destination_dir, path)?;
         ensure!(
             file_identity(&destination)? == file_identity(&stage_file)?,
             "Published identity changed"
         );
         verify(&mut destination, expected)?;
-        let mut final_source = scanner::open_file(&source_dir, path)?;
+        let mut final_source = scanner::open_file(source_dir, path)?;
         ensure!(
             source_stamp == scanner::stamp(&final_source)?,
             "Source replaced before baseline commit"
         );
         verify(&mut final_source, expected)?;
-        self.check_execution_roots(&local, &remote, &source_dir, &destination_dir)?;
+        self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
         // Baseline and completion are one SQLite transaction. Retain staging until commit.
         let tx = self.connection.transaction()?;
         tx.execute(
@@ -294,6 +309,14 @@ impl Store {
         // Keep the staging link as a recovery artifact. Cleanup is a separate explicit
         // maintenance task: unlinking a pathname can race an external replacement.
         Ok(())
+    }
+
+    pub(crate) fn execution_destination(&self, plan: i64) -> Result<String> {
+        Ok(self.connection.query_row(
+            "SELECT destination FROM executions WHERE plan=?1",
+            [plan],
+            |r| r.get(0),
+        )?)
     }
 
     fn check_execution_roots(
@@ -316,6 +339,16 @@ impl Store {
             );
         }
         Ok(())
+    }
+}
+
+fn expectations(
+    node: &crate::planner::Node,
+    destination: Side,
+) -> (&Option<Entry>, &Option<Entry>) {
+    match destination {
+        Side::Remote => (&node.expected_local, &node.expected_remote),
+        Side::Local => (&node.expected_remote, &node.expected_local),
     }
 }
 
@@ -372,16 +405,13 @@ pub(crate) fn is_artifact(
     side: &str,
     path: &Path,
 ) -> Result<bool> {
-    if side != "remote" {
-        return Ok(false);
-    }
-    if crate::cleanup::is_artifact(connection, root, path)? {
+    if crate::cleanup::is_artifact(connection, root, side, path)? {
         return Ok(true);
     }
     let mut statement = connection.prepare(
-        "SELECT e.identity,c.state FROM executions e LEFT JOIN cleanups c ON c.plan=e.plan WHERE e.stage=?1",
+        "SELECT e.identity,c.state FROM executions e LEFT JOIN cleanups c ON c.plan=e.plan WHERE e.stage=?1 AND e.destination=?2",
     )?;
-    let mut rows = statement.query([encode(path)])?;
+    let mut rows = statement.query(params![encode(path), side])?;
     let Some(row) = rows.next()? else {
         return Ok(false);
     };
@@ -421,10 +451,21 @@ mod tests {
     ];
 
     fn fixture() -> Result<(TempDir, Store, i64)> {
+        fixture_direction(false)
+    }
+
+    fn fixture_direction(download: bool) -> Result<(TempDir, Store, i64)> {
         let dir = TempDir::new()?;
         fs::create_dir(dir.path().join("local"))?;
         fs::create_dir(dir.path().join("remote"))?;
-        fs::write(dir.path().join("local/file"), vec![42; 150_000])?;
+        fs::write(
+            dir.path().join(if download {
+                "remote/file"
+            } else {
+                "local/file"
+            }),
+            vec![42; 150_000],
+        )?;
         let mut store = Store::initialize(
             &dir.path().join("state.db"),
             &dir.path().join("local"),
@@ -465,8 +506,11 @@ mod tests {
 
     #[test]
     fn every_error_boundary_resumes_after_reopen() -> Result<()> {
-        for point in POINTS {
-            let (dir, mut store, plan) = fixture()?;
+        for (download, point) in [false, true]
+            .into_iter()
+            .flat_map(|d| POINTS.iter().map(move |p| (d, p)))
+        {
+            let (dir, mut store, plan) = fixture_direction(download)?;
             let mut injected = false;
             assert!(
                 store
@@ -518,8 +562,11 @@ mod tests {
 
     #[test]
     fn process_exit_at_each_boundary_recovers() -> Result<()> {
-        for (index, point) in POINTS.iter().enumerate() {
-            let (dir, store, plan) = fixture()?;
+        for (download, (index, point)) in [false, true]
+            .into_iter()
+            .flat_map(|d| POINTS.iter().enumerate().map(move |p| (d, p)))
+        {
+            let (dir, store, plan) = fixture_direction(download)?;
             drop(store);
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "executor::tests::interrupted_execution_child"])
@@ -536,35 +583,42 @@ mod tests {
 
     #[test]
     fn process_exit_before_identity_preserves_unclaimed_artifact() -> Result<()> {
-        let (dir, store, plan) = fixture()?;
-        drop(store);
-        let status = Command::new(std::env::current_exe()?)
-            .args(["--exact", "executor::tests::interrupted_execution_child"])
-            .env("TWINTREE_EXECUTION_DB", dir.path().join("state.db"))
-            .env("TWINTREE_EXECUTION_POINT", POINTS.len().to_string())
-            .status()?;
-        assert_eq!(status.code(), Some(74));
-        let mut store = Store::open(&dir.path().join("state.db"))?;
-        assert!(store.execute_new_file(plan).is_err());
-        assert_eq!(store.execution_state(plan)?, "intent");
-        assert!(dir.path().join("remote/.twintree-stage-1-0").is_file());
-        assert!(!dir.path().join("remote/file").exists());
-        assert_eq!(fs::read(dir.path().join("local/file"))?, vec![42; 150_000]);
-        assert_eq!(
-            store
-                .connection
-                .query_row("SELECT COUNT(*) FROM baseline", [], |r| r.get::<_, i64>(0))?,
-            0
-        );
+        for download in [false, true] {
+            let (dir, store, plan) = fixture_direction(download)?;
+            let destination = dir.path().join(if download { "local" } else { "remote" });
+            let source = dir.path().join(if download { "remote" } else { "local" });
+            drop(store);
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "executor::tests::interrupted_execution_child"])
+                .env("TWINTREE_EXECUTION_DB", dir.path().join("state.db"))
+                .env("TWINTREE_EXECUTION_POINT", POINTS.len().to_string())
+                .status()?;
+            assert_eq!(status.code(), Some(74));
+            let mut store = Store::open(&dir.path().join("state.db"))?;
+            assert!(store.execute_new_file(plan).is_err());
+            assert_eq!(store.execution_state(plan)?, "intent");
+            assert!(destination.join(".twintree-stage-1-0").is_file());
+            assert!(!destination.join("file").exists());
+            assert_eq!(fs::read(source.join("file"))?, vec![42; 150_000]);
+            assert_eq!(
+                store
+                    .connection
+                    .query_row("SELECT COUNT(*) FROM baseline", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn concurrent_mutations_never_advance_baseline() -> Result<()> {
-        for mutation in 0..10 {
-            let (dir, mut store, plan) = fixture()?;
-            let local = dir.path().join("local");
-            let remote = dir.path().join("remote");
+        for (download, mutation) in [false, true]
+            .into_iter()
+            .flat_map(|d| (0..10).map(move |m| (d, m)))
+        {
+            let (dir, mut store, plan) = fixture_direction(download)?;
+            let local = dir.path().join(if download { "remote" } else { "local" });
+            let remote = dir.path().join(if download { "local" } else { "remote" });
             let boundary = if mutation >= 4 {
                 ExecutePoint::Recorded
             } else {
@@ -637,7 +691,7 @@ mod tests {
 
     #[test]
     fn unsupported_plans_and_stale_inputs_leave_roots_untouched() -> Result<()> {
-        for mode in 0..4 {
+        for mode in 0..3 {
             let (dir, mut store, _) = fixture()?;
             let local = dir.path().join("local");
             let remote = dir.path().join("remote");
@@ -646,10 +700,7 @@ mod tests {
                     fs::create_dir(local.join("folder"))?;
                     fs::rename(local.join("file"), local.join("folder/file"))?;
                 }
-                1 => {
-                    fs::rename(local.join("file"), remote.join("file"))?;
-                }
-                2 => fs::write(remote.join("file"), b"different")?,
+                1 => fs::write(remote.join("file"), b"different")?,
                 _ => fs::write(local.join("second"), b"second")?,
             }
             store.record_scan()?;
@@ -728,6 +779,73 @@ mod tests {
         assert_eq!(store.load_plan(plan)?.graph.to_json()?, before);
         store.execute_new_file(plan)?;
         assert_completed(&dir, &mut store, plan)?;
+        Ok(())
+    }
+
+    #[test]
+    fn version_five_migration_preserves_upload_and_cleanup() -> Result<()> {
+        let (dir, mut store, plan) = fixture()?;
+        store.execute_new_file(plan)?;
+        store
+            .cleanup_execution_with_hook(plan, |point| {
+                if point == crate::cleanup::CleanupPoint::Moved {
+                    anyhow::bail!("Stop after quarantine");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        store.connection.execute_batch(
+            "ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
+        )?;
+        drop(store);
+        let mut store = Store::open(&dir.path().join("state.db"))?;
+        assert_eq!(store.execution_destination(plan)?, "remote");
+        store.execute_new_file(plan)?;
+        store.cleanup_execution(plan)?;
+        assert_completed(&dir, &mut store, plan)?;
+        Ok(())
+    }
+
+    #[test]
+    fn version_five_migration_resumes_unfinished_upload() -> Result<()> {
+        let (dir, mut store, plan) = fixture()?;
+        store
+            .execute_new_file_with_hook(plan, |point| {
+                if point == ExecutePoint::Staged {
+                    anyhow::bail!("Stop before publication");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        store.connection.execute_batch(
+            "ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
+        )?;
+        drop(store);
+        let mut store = Store::open(&dir.path().join("state.db"))?;
+        assert_eq!(store.execution_destination(plan)?, "remote");
+        assert_eq!(store.execution_state(plan)?, "staged");
+        store.execute_new_file(plan)?;
+        assert_completed(&dir, &mut store, plan)?;
+        Ok(())
+    }
+
+    #[test]
+    fn download_artifacts_are_excluded_only_on_destination() -> Result<()> {
+        let (dir, mut store, plan) = fixture_direction(true)?;
+        store.execute_new_file(plan)?;
+        let source = dir.path().join("remote");
+        fs::write(source.join(".twintree-stage-1-0"), b"user content")?;
+        fs::create_dir(source.join(".twintree-cleanup-1"))?;
+        fs::write(source.join(".twintree-cleanup-1/user"), b"keep")?;
+        assert_eq!(store.record_scan()?, (1, 4));
+        store.cleanup_execution(plan)?;
+        assert_eq!(store.record_scan()?, (1, 4));
+        assert_eq!(
+            fs::read(source.join(".twintree-stage-1-0"))?,
+            b"user content"
+        );
+        assert_eq!(fs::read(source.join(".twintree-cleanup-1/user"))?, b"keep");
+        assert!(!dir.path().join("local/.twintree-stage-1-0").exists());
         Ok(())
     }
 }
