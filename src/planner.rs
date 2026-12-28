@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
 };
 
@@ -82,8 +82,10 @@ impl Graph {
     }
 
     pub fn ordered(&self) -> Result<Vec<&Node>> {
-        let mut completed = BTreeSet::new();
-        let mut result = vec![];
+        let mut remaining = Vec::with_capacity(self.nodes.len());
+        let mut dependents = vec![Vec::new(); self.nodes.len()];
+        let mut ready = VecDeque::new();
+        let mut result = Vec::with_capacity(self.nodes.len());
         for (id, node) in self.nodes.iter().enumerate() {
             ensure!(
                 id == node.id,
@@ -93,18 +95,27 @@ impl Graph {
                 node.dependencies.iter().all(|d| *d < self.nodes.len()),
                 "Missing dependency"
             );
+            remaining.push(node.dependencies.len());
+            if node.dependencies.is_empty() {
+                ready.push_back(id);
+            }
+            for dependency in &node.dependencies {
+                dependents[*dependency].push(id);
+            }
         }
-        while result.len() < self.nodes.len() {
-            let before = result.len();
-            for node in &self.nodes {
-                if !completed.contains(&node.id) && node.dependencies.is_subset(&completed) {
-                    completed.insert(node.id);
-                    result.push(node);
+        // Kahn's algorithm visits each node and dependency once. Queue insertion
+        // follows node order, so independent operations have a reproducible order.
+        while let Some(id) = ready.pop_front() {
+            result.push(&self.nodes[id]);
+            for dependent in &dependents[id] {
+                remaining[*dependent] -= 1;
+                if remaining[*dependent] == 0 {
+                    ready.push_back(*dependent);
                 }
             }
-            if before == result.len() {
-                bail!("Operation graph contains a cycle");
-            }
+        }
+        if result.len() != self.nodes.len() {
+            bail!("Operation graph contains a cycle");
         }
         Ok(result)
     }
@@ -231,6 +242,97 @@ mod tests {
         graph.push(std::path::Path::new("a"), Operation::CommitBaseline, &[1]);
         graph.push(std::path::Path::new("b"), Operation::CommitBaseline, &[0]);
         assert!(graph.ordered().is_err());
+    }
+
+    #[test]
+    fn invalid_identifiers_and_dependencies_are_rejected() {
+        let mut graph = Graph::default();
+        graph.push(std::path::Path::new("a"), Operation::CommitBaseline, &[1]);
+        assert!(
+            graph
+                .ordered()
+                .unwrap_err()
+                .to_string()
+                .contains("Missing dependency")
+        );
+        graph.nodes[0].dependencies.clear();
+        graph.nodes[0].id = 1;
+        assert!(
+            graph
+                .ordered()
+                .unwrap_err()
+                .to_string()
+                .contains("identifiers")
+        );
+    }
+
+    #[test]
+    fn empty_graph_and_self_dependency_are_handled() {
+        let mut graph = Graph::default();
+        assert!(graph.ordered().unwrap().is_empty());
+        graph.push(std::path::Path::new("a"), Operation::CommitBaseline, &[0]);
+        assert!(graph.ordered().unwrap_err().to_string().contains("cycle"));
+    }
+
+    #[test]
+    fn independent_work_does_not_hide_a_cycle() {
+        let mut graph = Graph::default();
+        for dependencies in [&[][..], &[2][..], &[1][..]] {
+            graph.push(
+                std::path::Path::new("a"),
+                Operation::CommitBaseline,
+                dependencies,
+            );
+        }
+        assert!(graph.ordered().is_err());
+        assert!(graph.to_json().is_err());
+    }
+
+    #[test]
+    fn reverse_chain_scales_without_repeated_graph_scans() {
+        let count = 20_000;
+        let mut graph = Graph::default();
+        for id in 0..count {
+            let dependencies = if id + 1 < count { vec![id + 1] } else { vec![] };
+            graph.push(
+                std::path::Path::new("a"),
+                Operation::CommitBaseline,
+                &dependencies,
+            );
+        }
+        let ids: Vec<_> = graph
+            .ordered()
+            .unwrap()
+            .iter()
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(ids, (0..count).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn branching_dependencies_are_ordered_reproducibly() {
+        let mut graph = Graph::default();
+        for dependencies in [&[][..], &[][..], &[0, 1][..], &[0][..], &[2, 3][..]] {
+            graph.push(
+                std::path::Path::new("a"),
+                Operation::CommitBaseline,
+                dependencies,
+            );
+        }
+        let ids: Vec<_> = graph
+            .ordered()
+            .unwrap()
+            .iter()
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(ids, vec![0, 1, 3, 2, 4]);
+        let repeated: Vec<_> = graph
+            .ordered()
+            .unwrap()
+            .iter()
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(ids, repeated);
     }
 
     #[test]
