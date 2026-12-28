@@ -43,6 +43,22 @@ fn commands_track_changes_without_changing_file_contents() {
     assert_eq!(value["nodes"][0]["operation"]["kind"], "report_conflict");
     assert!(value["nodes"][0]["expected_local"].is_object());
     assert!(value["nodes"][0]["expected_remote"].is_object());
+    let saved = run(&["save-plan"]);
+    assert!(saved.status.success());
+    assert!(
+        String::from_utf8(saved.stdout)
+            .unwrap()
+            .contains("Saved plan 1")
+    );
+    let saved = run(&["show-plan", "1"]);
+    assert!(saved.status.success());
+    let saved: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(saved["plan_id"], 1);
+    assert_eq!(saved["nodes"], value["nodes"]);
+    assert!(run(&["validate-plan", "1"]).status.success());
+    fs::write(remote.join("extra.txt"), b"changed after planning").unwrap();
+    assert!(!run(&["validate-plan", "1"]).status.success());
+    assert!(!run(&["show-plan", "999"]).status.success());
     assert_eq!(fs::read(local.join("file.txt")).unwrap(), b"local version");
     assert_eq!(
         fs::read(remote.join("file.txt")).unwrap(),

@@ -10,9 +10,10 @@ use std::{
 
 pub mod planner;
 pub mod reconcile;
+pub mod saved_plan;
 pub mod scanner;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub directory: bool,
     pub size: u64,
@@ -109,6 +110,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        saved_plan::migrate(&mut connection)?;
         Ok(Self {
             connection,
             _lock: lock,
@@ -121,12 +123,12 @@ impl Store {
             "Database does not exist; run init first"
         );
         let lock = lock_database(database)?;
-        let connection =
+        let mut connection =
             Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let application: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            application == 1415006034 && version == 2,
+            application == 1415006034 && matches!(version, 2 | 3),
             "Unsupported database format; version 2 requires roots captured with filesystem identities. Initialize a new database."
         );
         let platform: String =
@@ -139,6 +141,7 @@ impl Store {
         connection.execute_batch(
             "PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;",
         )?;
+        saved_plan::migrate(&mut connection)?;
         Ok(Self {
             connection,
             _lock: lock,

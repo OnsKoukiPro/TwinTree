@@ -8,14 +8,16 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Local,
     Remote,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "side", rename_all = "snake_case")]
 pub enum Operation {
     CreateDirectory(Side),
@@ -177,13 +179,17 @@ pub fn build(decisions: &[Decision], local: &Snapshot, remote: &Snapshot) -> Res
             }
         }
     }
-    for (parent_path, side, parent) in &removals {
-        for (child_path, child_side, child) in &removals {
-            if side == child_side
-                && parent_path != child_path
-                && child_path.starts_with(parent_path)
-            {
+    let removal_ids: BTreeMap<_, _> = removals
+        .iter()
+        .map(|(path, side, id)| ((*side, path.as_path()), *id))
+        .collect();
+    // Linking only the nearest removed ancestor preserves descendant-first
+    // ordering transitively without comparing every pair or adding redundant edges.
+    for (path, side, child) in &removals {
+        for ancestor in path.ancestors().skip(1) {
+            if let Some(parent) = removal_ids.get(&(*side, ancestor)) {
                 graph.nodes[*parent].dependencies.insert(*child);
+                break;
             }
         }
     }
@@ -410,5 +416,95 @@ mod tests {
             removals,
             vec![PathBuf::from("folder/file"), PathBuf::from("folder")]
         );
+    }
+
+    #[test]
+    fn removal_dependencies_use_nearest_ancestor_even_with_reversed_input() {
+        let decisions: Vec<_> = ["tree/branch/gap/leaf", "tree/branch", "tree"]
+            .into_iter()
+            .map(|path| Decision {
+                path: path.into(),
+                action: Action::DeleteLocal,
+            })
+            .collect();
+        let graph = build(&decisions, &Snapshot::new(), &Snapshot::new()).unwrap();
+        let removals: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.operation == Operation::MoveToTrash(Side::Local))
+            .collect();
+        assert!(removals[0].dependencies.is_empty());
+        assert_eq!(removals[1].dependencies, BTreeSet::from([removals[0].id]));
+        assert_eq!(removals[2].dependencies, BTreeSet::from([removals[1].id]));
+        let ordered: Vec<_> = graph
+            .ordered()
+            .unwrap()
+            .into_iter()
+            .filter(|node| node.operation == Operation::MoveToTrash(Side::Local))
+            .map(|node| node.path.clone())
+            .collect();
+        assert_eq!(
+            ordered,
+            decisions.iter().map(|d| d.path.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn removal_dependencies_respect_side_and_path_components() {
+        let decisions: Vec<_> = [
+            ("tree", Action::DeleteLocal),
+            ("tree/branch", Action::DeleteRemote),
+            ("tree/branch/leaf", Action::DeleteLocal),
+            ("treehouse/file", Action::DeleteLocal),
+        ]
+        .into_iter()
+        .map(|(path, action)| Decision {
+            path: path.into(),
+            action,
+        })
+        .collect();
+        let graph = build(&decisions, &Snapshot::new(), &Snapshot::new()).unwrap();
+        let removals: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.operation, Operation::MoveToTrash(_)))
+            .collect();
+        assert_eq!(removals[0].dependencies, BTreeSet::from([removals[2].id]));
+        assert!(
+            removals[1..]
+                .iter()
+                .all(|node| node.dependencies.is_empty())
+        );
+    }
+
+    #[test]
+    fn wide_removal_tree_has_one_dependency_per_child() {
+        let count = 20_000;
+        let mut decisions = vec![Decision {
+            path: "tree".into(),
+            action: Action::DeleteRemote,
+        }];
+        decisions.extend((0..count).map(|id| Decision {
+            path: PathBuf::from(format!("tree/file-{id}")),
+            action: Action::DeleteRemote,
+        }));
+        let graph = build(&decisions, &Snapshot::new(), &Snapshot::new()).unwrap();
+        assert_eq!(graph.nodes[0].dependencies.len(), count);
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .map(|node| node.dependencies.len())
+                .sum::<usize>(),
+            2 * count + 1
+        );
+        let removals: Vec<_> = graph
+            .ordered()
+            .unwrap()
+            .into_iter()
+            .filter(|node| matches!(node.operation, Operation::MoveToTrash(_)))
+            .collect();
+        assert_eq!(removals.len(), count + 1);
+        assert_eq!(removals.last().unwrap().path, PathBuf::from("tree"));
     }
 }

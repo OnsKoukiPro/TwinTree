@@ -26,6 +26,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Persist a preview from the last completed scan.
+    SavePlan,
+    /// Inspect a previously saved preview without rescanning.
+    ShowPlan {
+        id: i64,
+    },
+    /// Compare a saved plan with live roots and the current baseline.
+    ValidatePlan {
+        id: i64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -42,6 +52,24 @@ fn main() -> Result<()> {
             print_changes(&store)?;
         }
         Command::Status => print_changes(&Store::open(&cli.database)?)?,
+        Command::SavePlan => {
+            let saved = Store::open(&cli.database)?.save_plan()?;
+            println!(
+                "Saved plan {} from scan {}. Operations remain non-executable.",
+                saved.id, saved.generation
+            );
+        }
+        Command::ShowPlan { id } => {
+            let saved = Store::open(&cli.database)?.load_plan(id)?;
+            let mut value = saved.graph.to_json()?;
+            value["plan_id"] = saved.id.into();
+            value["generation"] = saved.generation.into();
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Command::ValidatePlan { id } => {
+            Store::open(&cli.database)?.validate_plan(id)?;
+            println!("Plan {id} matches current observations. Recheck before any future mutation.");
+        }
         Command::Plan { json } => {
             let graph = Store::open(&cli.database)?.operation_graph()?;
             if json {
