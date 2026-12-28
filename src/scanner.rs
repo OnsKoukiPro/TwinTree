@@ -21,7 +21,7 @@ pub enum ScanPoint {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Stamp {
+pub(crate) struct Stamp {
     identity: Identity,
     length: u64,
     modified: std::time::SystemTime,
@@ -35,7 +35,7 @@ type Identity = (u64, u64);
 #[cfg(windows)]
 type Identity = (u64, [u8; 16]);
 
-fn stamp(file: &fs::File) -> Result<Stamp> {
+pub(crate) fn stamp(file: &fs::File) -> Result<Stamp> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
     let identity = {
@@ -91,7 +91,7 @@ fn identity_bytes(identity: &Identity) -> Vec<u8> {
     bytes
 }
 
-fn open_root(root: &Path) -> Result<(Dir, PathBuf, Dir)> {
+pub(crate) fn open_root(root: &Path) -> Result<(Dir, PathBuf, Dir)> {
     let absolute = std::path::absolute(root)?;
     ensure!(
         absolute.file_name().is_some() || absolute.parent().is_none(),
@@ -110,7 +110,7 @@ pub(crate) fn root_identity(root: &Path) -> Result<Vec<u8>> {
     Ok(identity_bytes(&dir_stamp(&dir)?.identity))
 }
 
-fn open_file(dir: &Dir, name: &Path) -> Result<fs::File> {
+pub(crate) fn open_file(dir: &Dir, name: &Path) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]

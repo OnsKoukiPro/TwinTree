@@ -84,3 +84,44 @@ fn missing_database_is_an_error_without_creating_state() {
     assert!(!result.status.success());
     assert!(!directory.path().join(".twintree").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_execution_publishes_once_and_advances_baseline() {
+    let directory = TempDir::new().unwrap();
+    fs::create_dir(directory.path().join("local")).unwrap();
+    fs::create_dir(directory.path().join("remote")).unwrap();
+    fs::write(directory.path().join("local/file"), b"original").unwrap();
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_twintree"))
+            .current_dir(directory.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            arguments,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    run(&["init", "--local", "local", "--remote-dir", "remote"]);
+    run(&["scan"]);
+    run(&["save-plan"]);
+    run(&["execute-new-file", "1"]);
+    assert_eq!(
+        String::from_utf8_lossy(&run(&["show-execution", "1"]).stdout).trim(),
+        "done"
+    );
+    run(&["execute-new-file", "1"]);
+    assert_eq!(
+        fs::read(directory.path().join("remote/file")).unwrap(),
+        b"original"
+    );
+    run(&["scan"]);
+    let output = run(&["plan", "--json"]);
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(graph["nodes"][0]["operation"]["kind"], "commit_baseline");
+}

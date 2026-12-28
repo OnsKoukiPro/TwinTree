@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use twintree::Store;
 
 #[derive(Parser)]
-#[command(version, about = "Read-only filesystem change tracker")]
+#[command(
+    version,
+    about = "Filesystem change tracker with a narrow recoverable executor"
+)]
 struct Cli {
     #[arg(long, default_value = ".twintree/state.sqlite")]
     database: PathBuf,
@@ -36,6 +39,14 @@ enum Command {
     ValidatePlan {
         id: i64,
     },
+    /// Execute or resume one new top-level local-to-remote file (Unix only).
+    ExecuteNewFile {
+        id: i64,
+    },
+    /// Inspect the durable executor state.
+    ShowExecution {
+        id: i64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -55,7 +66,7 @@ fn main() -> Result<()> {
         Command::SavePlan => {
             let saved = Store::open(&cli.database)?.save_plan()?;
             println!(
-                "Saved plan {} from scan {}. Operations remain non-executable.",
+                "Saved plan {} from scan {}. Review before explicit execution.",
                 saved.id, saved.generation
             );
         }
@@ -69,6 +80,13 @@ fn main() -> Result<()> {
         Command::ValidatePlan { id } => {
             Store::open(&cli.database)?.validate_plan(id)?;
             println!("Plan {id} matches current observations. Recheck before any future mutation.");
+        }
+        Command::ExecuteNewFile { id } => {
+            Store::open(&cli.database)?.execute_new_file(id)?;
+            println!("Plan {id} completed. Run scan to refresh observations.");
+        }
+        Command::ShowExecution { id } => {
+            println!("{}", Store::open(&cli.database)?.execution_state(id)?);
         }
         Command::Plan { json } => {
             let graph = Store::open(&cli.database)?.operation_graph()?;

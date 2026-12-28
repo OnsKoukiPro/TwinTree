@@ -8,6 +8,7 @@ use std::{
     time::SystemTime,
 };
 
+pub mod executor;
 pub mod planner;
 pub mod reconcile;
 pub mod saved_plan;
@@ -49,7 +50,17 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 
 pub struct Store {
     connection: Connection,
-    _lock: File,
+    _lock: DatabaseLock,
+}
+
+struct DatabaseLock(File);
+
+impl Drop for DatabaseLock {
+    fn drop(&mut self) {
+        // Release explicitly after the connection drops. A concurrent Unix spawn
+        // can temporarily inherit this open description before exec closes it.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
 #[derive(Debug)]
@@ -111,6 +122,7 @@ impl Store {
         }
         tx.commit()?;
         saved_plan::migrate(&mut connection)?;
+        executor::migrate(&mut connection)?;
         Ok(Self {
             connection,
             _lock: lock,
@@ -128,8 +140,8 @@ impl Store {
         let application: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            application == 1415006034 && matches!(version, 2 | 3),
-            "Unsupported database format; version 2 requires roots captured with filesystem identities. Initialize a new database."
+            application == 1415006034 && matches!(version, 2..=4),
+            "Unsupported database format; supported versions are 2 through 4. Initialize a new database."
         );
         let platform: String =
             connection.query_row("SELECT platform FROM format", [], |r| r.get(0))?;
@@ -142,6 +154,7 @@ impl Store {
             "PRAGMA synchronous=FULL; PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;",
         )?;
         saved_plan::migrate(&mut connection)?;
+        executor::migrate(&mut connection)?;
         Ok(Self {
             connection,
             _lock: lock,
@@ -188,10 +201,14 @@ impl Store {
                     tx.query_row("SELECT identity FROM roots WHERE side=?1", [side], |r| {
                         r.get(0)
                     })?;
-                counts[index] = scanner::scan_with_identity(
+                let mut observed = 0;
+                scanner::scan_with_identity(
                     &root,
                     Some(&identity),
                     |path, entry| {
+                        if executor::is_artifact(&tx, &root, side, path)? {
+                            return Ok(());
+                        }
                         insert.execute(params![
                             generation,
                             side,
@@ -200,10 +217,12 @@ impl Store {
                             i64::try_from(entry.size)?,
                             entry.hash
                         ])?;
+                        observed += 1;
                         Ok(())
                     },
                     |point, path| hook(side, point, path),
                 )?;
+                counts[index] = observed;
             }
         }
         tx.execute(
@@ -395,7 +414,7 @@ fn resolve_database_path(database: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn lock_database(database: &Path) -> Result<File> {
+fn lock_database(database: &Path) -> Result<DatabaseLock> {
     let mut name = database.as_os_str().to_os_string();
     name.push(".lock");
     let file = fs::OpenOptions::new()
@@ -406,7 +425,7 @@ fn lock_database(database: &Path) -> Result<File> {
         .open(PathBuf::from(name))?;
     fs2::FileExt::try_lock_exclusive(&file)
         .context("Another TwinTree process is using this database")?;
-    Ok(file)
+    Ok(DatabaseLock(file))
 }
 
 #[cfg(unix)]
@@ -444,6 +463,23 @@ fn decode(bytes: Vec<u8>) -> Result<PathBuf> {
 #[cfg(test)]
 mod store_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_store_unlocks_even_with_a_duplicated_lock_descriptor() -> Result<()> {
+        let directory = tempfile::TempDir::new()?;
+        let local = directory.path().join("local");
+        let remote = directory.path().join("remote");
+        fs::create_dir(&local)?;
+        fs::create_dir(&remote)?;
+        let database = directory.path().join("state.db");
+        let store = Store::initialize(&database, &local, &remote)?;
+        let _inherited = store._lock.0.try_clone()?;
+        assert!(Store::open(&database).is_err());
+        drop(store);
+        Store::open(&database)?;
+        Ok(())
+    }
 
     #[test]
     fn failed_publication_rolls_back_the_entire_generation() {

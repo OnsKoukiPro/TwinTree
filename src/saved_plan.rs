@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version == 3 {
+    if version >= 3 {
         return Ok(());
     }
     ensure!(version == 2, "Unsupported database version");
@@ -193,6 +193,9 @@ impl Store {
                 &root,
                 Some(&identity),
                 |path, entry| {
+                    if crate::executor::is_artifact(&self.connection, &root, side, path)? {
+                        return Ok(());
+                    }
                     ensure!(
                         expected.remove(path).as_ref() == Some(entry),
                         "Stale plan: {side} path changed: {}",
@@ -250,7 +253,7 @@ mod tests {
         let (dir, store, _) = fixture();
         let before = store.operation_graph()?.to_json()?;
         store.connection.execute_batch(
-            "DROP TABLE plan_dependencies; DROP TABLE plan_nodes; DROP TABLE plan_inputs;
+            "DROP TABLE executions; DROP TABLE plan_dependencies; DROP TABLE plan_nodes; DROP TABLE plan_inputs;
              DROP TABLE plans; PRAGMA user_version=2;",
         )?;
         drop(store);
