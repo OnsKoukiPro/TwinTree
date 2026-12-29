@@ -1,14 +1,12 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg?v=r6"><img src=".github/assets/banner-light.svg?v=r6" alt="TwinTree: Rust filesystem synchronization prototype. Journaled single-file execution on Unix." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg?v=r7"><img src=".github/assets/banner-light.svg?v=r7" alt="TwinTree: Rust filesystem synchronization prototype. Journaled single-file execution on Unix." width="100%"></picture>
 
-**Rust sync engine prototype.** Tracks filesystem changes, plans operations, and recovers interrupted single-file transfers.
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/scope-dark.svg?v=r7"><img src=".github/assets/scope-light.svg?v=r7" alt="Windows and Unix: tracking, reconciliation, saved plans. Unix: one new file per plan, nested folders, recovery and cleanup. Pending: multiple files, overwrites, deletions, Windows execution and network backends." width="100%"></picture>
+
+<a id="architecture"></a>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/overview-dark.svg?v=r7"><img src=".github/assets/overview-light.svg?v=r7" alt="Both roots are local directories. Scanner records both observations atomically in SQLite. Reconciler compares local, baseline and remote state. Planner orders parent creation before file upload. Explicit Unix execution stages, verifies and publishes one new file. Journal states: intent, staged, published, done. Repeat execution to recover; clean up staging explicitly." width="100%"></picture>
 
 <p align="center"><a href="#architecture">Architecture</a> &nbsp; / &nbsp; <a href="#usage">Usage</a> &nbsp; / &nbsp; <a href="docs/implementation.md">Technical reference</a></p>
-
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/scope-dark.svg?v=r6"><img src=".github/assets/scope-light.svg?v=r6" alt="Windows and Unix: tracking, reconciliation, saved plans. Unix: one new file per plan, nested folders, recovery and cleanup. Pending: multiple files, overwrites, deletions, Windows execution and network backends." width="100%"></picture>
-
-## Architecture
-
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/overview-dark.svg?v=r6"><img src=".github/assets/overview-light.svg?v=r6" alt="Both roots are local directories. Scanner records both observations atomically in SQLite. Reconciler compares local, baseline and remote state. Planner orders parent creation before file upload. Explicit Unix execution stages, verifies and publishes one new file. Journal states: intent, staged, published, done. Repeat execution to recover; clean up staging explicitly." width="100%"></picture>
 
 ## Usage
 

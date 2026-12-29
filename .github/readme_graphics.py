@@ -12,8 +12,49 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / ".github" / "assets"
 
 
+def animate_svg(svg):
+    """Match the profile README's SMIL typing and staggered reveal effects.
+
+    Static SVG content stays visible in viewers that do not support SMIL.
+    """
+    counter = 0
+
+    def reveal(match):
+        nonlocal counter
+        index = counter
+        counter += 1
+        node = match.group(0)
+        x = float(re.search(r'x="([\d.-]+)"', node).group(1))
+        y = float(re.search(r'y="([\d.-]+)"', node).group(1))
+        size = float(re.search(r'font-size="([\d.]+)"', node).group(1))
+        begin = 0.15 + min(index, 10) * 0.09
+        ident = f"readme-reveal-{index}"
+        if size >= 40:
+            steps = ";".join(str(i * 120) for i in range(11))
+            return (f'<clipPath id="{ident}"><rect x="{x - 4}" y="{y - size * 1.2}" '
+                    f'width="1200" height="{size * 1.6}">'
+                    '<set attributeName="width" to="0" begin="0s" fill="freeze"/>'
+                    f'<animate attributeName="width" values="{steps}" calcMode="discrete" '
+                    f'dur="0.9s" begin="{begin:.2f}s" fill="freeze"/>'
+                    f'</rect></clipPath><g clip-path="url(#{ident})">{node}</g>')
+        return (f'<filter id="{ident}" x="-10%" y="-50%" width="120%" height="200%">'
+                '<feGaussianBlur stdDeviation="0">'
+                '<set attributeName="stdDeviation" to="5" begin="0s" fill="freeze"/>'
+                f'<animate attributeName="stdDeviation" values="5;0" dur="0.7s" '
+                f'begin="{begin:.2f}s" fill="freeze"/></feGaussianBlur></filter>'
+                f'<g filter="url(#{ident})">'
+                '<set attributeName="opacity" to="0" begin="0s" fill="freeze"/>'
+                f'<animate attributeName="opacity" values="0;1" dur="0.7s" begin="{begin:.2f}s" fill="freeze"/>'
+                f'<animateTransform attributeName="transform" type="translate" values="0 8;0 0" '
+                f'dur="0.7s" begin="{begin:.2f}s" fill="freeze"/>{node}</g>')
+
+    return re.sub(r'<text\b[^>]*>.*?</text>', reveal, svg)
+
+
 def build(theme):
     source = (ASSETS / f"banner-{theme}.svg").read_text(encoding="utf-8")
+    if "readme-reveal-" not in source:
+        (ASSETS / f"banner-{theme}.svg").write_text(animate_svg(source), encoding="utf-8")
     fonts = "".join(re.findall(r"@font-face\{[^}]+\}", source))
     dark = theme == "dark"
     bg, fg, muted, line, blue, green = (
@@ -37,7 +78,7 @@ def build(theme):
                '.s{font-family:Outfit,sans-serif;font-weight:300}'
                '.m{font-family:JetBrainsMono,monospace;font-weight:300}</style>'
                f'<rect width="1200" height="{height}" fill="{bg}"/>{body}</svg>\n')
-        (ASSETS / f"{name}-{theme}.svg").write_text(svg, encoding="utf-8")
+        (ASSETS / f"{name}-{theme}.svg").write_text(animate_svg(svg), encoding="utf-8")
 
     sections = [
         ("scope-title", "01 / CAPABILITIES", "Implementation status", "Supported operations, platform coverage, and pending features."),
