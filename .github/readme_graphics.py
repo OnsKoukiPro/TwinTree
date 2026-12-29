@@ -114,6 +114,46 @@ def build(theme):
     body += text(0, 544, "All state is local. The remote root has no network backend.", 23, muted)
     save("architecture", 570, "Two local filesystem roots feed the scanner and SQLite store. Reconciliation reads observations and baseline to build a dependency graph. Unix execution and explicit cleanup use durable journals. There is no network backend.", body)
 
+    # Compact README overview: connected components and actual file dependencies.
+    def arrow(x1, y1, x2, y2, color=blue):
+        return (f'<path d="M{x1} {y1}L{x2} {y2}" stroke="{color}" stroke-width="2"/>'
+                f'<path d="M{x2 - 9} {y2 - 6}L{x2} {y2}L{x2 - 9} {y2 + 6}" stroke="{color}" stroke-width="2"/>')
+
+    def folder(x, y, label, accent):
+        return (f'<path d="M{x} {y + 10}V{y}H{x + 28}L{x + 38} {y + 10}H{x + 70}V{y + 48}H{x}Z" '
+                f'stroke="{accent}" stroke-width="2"/>'
+                + text(x + 92, y + 32, label, 25, fg, True))
+
+    body = text(0, 30, "01 / OBSERVE AND PLAN", 16, blue, True)
+    body += folder(20, 77, "device/", blue) + folder(20, 161, "cloud/", green)
+    body += text(20, 246, "LOCAL FILESYSTEM ROOTS", 15, muted, True)
+    body += '<path d="M288 101H321V185H288M321 143H365" stroke="' + blue + '" stroke-width="2"/>'
+    body += arrow(365, 143, 398, 143)
+    body += box(400, 65, 320, 170, "SCAN + HASH", "SQLite observations", ["Commit both roots together.", "Failure rolls back both."], blue)
+    body += arrow(720, 143, 810, 143)
+    body += box(810, 65, 390, 170, "RECONCILE + PLAN", "Dependency graph", ["Local / baseline / remote", "Concurrent edits: conflict"], green)
+    body += rule(0, 280, 1200, 280)
+    body += text(0, 322, "02 / EXAMPLE OPERATION ORDER", 16, blue, True)
+    for x, label, heading in [(0, "PARENT", "Create docs/"), (420, "CHILD", "Create notes/"), (840, "FILE", "Upload todo.txt")]:
+        body += box(x, 350, 360, 110, label, heading, [])
+    body += arrow(360, 405, 420, 405) + arrow(780, 405, 840, 405)
+    body += text(0, 499, "DESTINATION", 15, muted, True)
+    body += text(175, 499, "cloud/docs/notes/todo.txt", 24, green, True)
+    body += rule(0, 535, 1200, 535)
+    body += text(0, 577, "03 / EXECUTE AND RECOVER", 16, blue, True)
+    states = [("intent", "Journal"), ("staged", "Copy + hash + fsync"),
+              ("published", "Hard-link; no overwrite"), ("done", "Commit baseline")]
+    for i, (state, caption) in enumerate(states):
+        x = i * 310
+        body += f'<rect x="{x}" y="606" width="270" height="108" rx="4" stroke="{line}"/>'
+        body += text(x + 18, 647, state, 25, green, True)
+        body += text(x + 18, 687, caption, 21, muted)
+        if i < 3:
+            body += arrow(x + 270, 660, x + 310, 660, green)
+    body += text(0, 760, "RESTART", 15, blue, True) + text(145, 760, "Repeat execution; recheck identities before continuing.", 24)
+    body += text(0, 804, "CLEANUP", 15, blue, True) + text(145, 804, "Explicit command removes the staging link after completion.", 24)
+    save("overview", 835, "TwinTree architecture: two local roots feed atomic SQLite observations, then three-way reconciliation and a dependency graph. Example: create docs, create notes, upload todo.txt. Explicit Unix execution journals intent, staged, published and done. Restart rechecks identities; cleanup explicitly removes staging.", body)
+
     body = text(0, 31, "COMMANDS / INPUTS AND PERSISTED OUTPUTS", 15, blue, True)
     rows = [
         ("01", "init", "Existing root paths", "Registered paths + root identities"),
