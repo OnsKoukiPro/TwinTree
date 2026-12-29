@@ -1,4 +1,4 @@
-//! Narrow, fail-closed executor for one top-level file creation in either direction.
+//! Narrow, fail-closed executor for one file creation in either direction.
 //! Journal commits precede mutations. Publication uses a no-replace hard link.
 use crate::{
     Entry, Store, decode, encode,
@@ -6,7 +6,8 @@ use crate::{
     scanner,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params};
+use cap_fs_ext::DirExt;
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path},
@@ -35,6 +36,9 @@ pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutePoint {
     Intent,
+    DirectoryIntent,
+    UnclaimedDirectory,
+    DirectoryReady,
     UnclaimedStage,
     StageCreated,
     CopyChunk,
@@ -48,6 +52,79 @@ pub enum ExecutePoint {
 }
 
 impl Store {
+    fn prepare_parents(
+        &self,
+        plan: i64,
+        root: &cap_std::fs::Dir,
+        path: &Path,
+        nodes: &[&crate::planner::Node],
+        side: Side,
+        hook: &mut impl FnMut(ExecutePoint) -> Result<()>,
+    ) -> Result<Parents> {
+        let mut parents: Parents = Vec::new();
+        let mut prefix = std::path::PathBuf::new();
+        for component in path.parent().context("Missing parent")?.components() {
+            prefix.push(component);
+            check_parents(root, &parents)?;
+            let owner = parents.last().map_or(root, |(_, d, _)| d);
+            let name = Path::new(component.as_os_str());
+            let recorded: Option<Option<Vec<u8>>> = self
+                .connection
+                .query_row(
+                    "SELECT identity FROM execution_directories WHERE plan=?1 AND path=?2",
+                    params![plan, encode(&prefix)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let create = nodes
+                .iter()
+                .any(|n| n.path == prefix && n.operation == Operation::CreateDirectory(side));
+            let directory = match recorded {
+                Some(Some(identity)) => {
+                    let directory = owner.open_dir_nofollow(name)?;
+                    ensure!(
+                        dir_identity(&directory)? == identity,
+                        "Execution parent was replaced"
+                    );
+                    directory
+                }
+                record => {
+                    let directory = if create {
+                        if record.is_none() {
+                            self.connection.execute(
+                                "INSERT INTO execution_directories VALUES (?1,?2,NULL)",
+                                params![plan, encode(&prefix)],
+                            )?;
+                            hook(ExecutePoint::DirectoryIntent)?;
+                        }
+                        // Never claim a directory left between mkdir and identity commit.
+                        owner.create_dir(name).context(
+                            "Parent exists without a claimed identity; preserve for inspection",
+                        )?;
+                        let directory = owner.open_dir_nofollow(name)?;
+                        sync_directory(owner)?;
+                        hook(ExecutePoint::UnclaimedDirectory)?;
+                        directory
+                    } else {
+                        ensure!(record.is_none(), "Unclaimed existing parent");
+                        owner.open_dir_nofollow(name)?
+                    };
+                    sync_directory(&directory)?;
+                    self.connection.execute(
+                        "INSERT OR REPLACE INTO execution_directories VALUES (?1,?2,?3)",
+                        params![plan, encode(&prefix), dir_identity(&directory)?],
+                    )?;
+                    hook(ExecutePoint::DirectoryReady)?;
+                    directory
+                }
+            };
+            let identity = dir_identity(&directory)?;
+            parents.push((prefix.clone(), directory, identity));
+            check_parents(root, &parents)?;
+        }
+        Ok(parents)
+    }
+
     pub fn execution_state(&self, plan: i64) -> Result<String> {
         self.connection
             .query_row("SELECT state FROM executions WHERE plan=?1", [plan], |r| {
@@ -55,7 +132,7 @@ impl Store {
             })
             .context("Execution does not exist")
     }
-    /// Executes or resumes exactly one top-level file creation. Other plans are rejected.
+    /// Executes or resumes one file creation and its ancestor directories.
     /// Windows is disabled until directory durability has a tested implementation.
     pub fn execute_new_file(&mut self, plan: i64) -> Result<()> {
         self.execute_new_file_with_hook(plan, |_| Ok(()))
@@ -72,8 +149,14 @@ impl Store {
         );
         let saved = self.load_plan(plan)?;
         let nodes = saved.graph.ordered()?;
-        ensure!(nodes.len() == 3, "Executor requires exactly one new file");
-        let destination_side = match nodes[0].operation {
+        let files: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|n| matches!(n.operation, Operation::StageFile(_)))
+            .collect();
+        ensure!(files.len() == 1, "Executor requires exactly one new file");
+        let file_node = files[0];
+        let destination_side = match file_node.operation {
             Operation::StageFile(side) => side,
             _ => anyhow::bail!("Executor requires a file staging operation"),
         };
@@ -81,18 +164,12 @@ impl Store {
             Side::Local => "local",
             Side::Remote => "remote",
         };
+        let path = &file_node.path;
         ensure!(
-            nodes[1].operation == Operation::PublishFile(destination_side)
-                && nodes[2].operation == Operation::CommitBaseline,
-            "Only single-file creation is supported"
+            path.components().all(|c| matches!(c, Component::Normal(_))),
+            "Executor requires a relative normal path"
         );
-        let path = &nodes[0].path;
-        let mut components = path.components();
-        ensure!(
-            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
-            "Executor requires a top-level file"
-        );
-        let expected = expectations(nodes[0], destination_side)
+        let expected = expectations(file_node, destination_side)
             .0
             .as_ref()
             .context("Missing source expectation")?;
@@ -101,9 +178,32 @@ impl Store {
             "Invalid file expectation"
         );
         ensure!(
-            nodes.iter().all(|n| n.path == *path
-                && expectations(n, destination_side).0.as_ref() == Some(expected)
-                && expectations(n, destination_side).1.is_none()),
+            nodes.iter().all(|n| {
+                let (source, destination) = expectations(n, destination_side);
+                if n.path == *path {
+                    source.as_ref() == Some(expected)
+                        && destination.is_none()
+                        && (n.operation == Operation::CommitBaseline
+                            || n.operation == Operation::StageFile(destination_side)
+                            || n.operation == Operation::PublishFile(destination_side))
+                } else {
+                    path.starts_with(&n.path)
+                        && source.as_ref().is_some_and(|e| e.directory)
+                        && (destination.is_none() || destination == source)
+                        && (n.operation == Operation::CommitBaseline
+                            || (destination.is_none()
+                                && n.operation == Operation::CreateDirectory(destination_side)))
+                }
+            }) && nodes
+                .iter()
+                .filter(|n| n.operation == Operation::PublishFile(destination_side))
+                .count()
+                == 1
+                && nodes
+                    .iter()
+                    .filter(|n| n.path == *path && n.operation == Operation::CommitBaseline)
+                    .count()
+                    == 1,
             "Inconsistent file plan"
         );
         let existing: i64 = self.connection.query_row(
@@ -119,13 +219,14 @@ impl Store {
             )?;
             ensure!(active == 0, "Resume the unfinished execution first");
             self.validate_plan(plan)?;
-            let stage = std::path::PathBuf::from(format!(".twintree-stage-{plan}-{}", nodes[0].id));
+            let stage =
+                std::path::PathBuf::from(format!(".twintree-stage-{plan}-{}", file_node.id));
             ensure!(stage != *path, "Destination collides with staging name");
             self.connection.execute(
                 "INSERT INTO executions (plan,node,path,stage,identity,state,destination) VALUES (?1,?2,?3,?4,NULL,'intent',?5)",
                 params![
                     plan,
-                    i64::try_from(nodes[0].id)?,
+                    i64::try_from(file_node.id)?,
                     encode(path),
                     encode(&stage), side
                 ],
@@ -145,7 +246,7 @@ impl Store {
         );
         let stage = decode(stage)?;
         ensure!(
-            stage == Path::new(&format!(".twintree-stage-{plan}-{}", nodes[0].id)),
+            stage == Path::new(&format!(".twintree-stage-{plan}-{}", file_node.id)),
             "Invalid staging path"
         );
         if state == "done" {
@@ -168,7 +269,21 @@ impl Store {
             Side::Local => (&remote_dir, &local_dir),
         };
         self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
-        let mut source = scanner::open_file(source_dir, path)?;
+        let source_parents = open_parents(source_dir, path)?;
+        let destination_parents = self.prepare_parents(
+            plan,
+            destination_dir,
+            path,
+            &nodes,
+            destination_side,
+            &mut hook,
+        )?;
+        let source_parent = source_parents.last().map_or(source_dir, |(_, d, _)| d);
+        let destination_parent = destination_parents
+            .last()
+            .map_or(destination_dir, |(_, d, _)| d);
+        let name = Path::new(path.file_name().context("Missing file name")?);
+        let mut source = scanner::open_file(source_parent, name)?;
         let source_stamp = scanner::stamp(&source)?;
         verify(&mut source, expected)?;
         let mut stage_file = match identity {
@@ -246,7 +361,9 @@ impl Store {
             source_stamp == scanner::stamp(&source)?,
             "Source changed during execution"
         );
-        let mut named_source = scanner::open_file(source_dir, path)?;
+        check_parents(source_dir, &source_parents)?;
+        check_parents(destination_dir, &destination_parents)?;
+        let mut named_source = scanner::open_file(source_parent, name)?;
         ensure!(
             source_stamp == scanner::stamp(&named_source)?,
             "Source was replaced"
@@ -254,7 +371,7 @@ impl Store {
         verify(&mut named_source, expected)?;
         self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
         // A prior publication is ours only when it still names the staged inode.
-        match scanner::open_file(destination_dir, path) {
+        match scanner::open_file(destination_parent, name) {
             Ok(mut destination) => {
                 ensure!(
                     file_identity(&destination)? == file_identity(&stage_file)?,
@@ -269,13 +386,14 @@ impl Store {
                     "Staging name replaced"
                 );
                 destination_dir
-                    .hard_link(&stage, destination_dir, path)
+                    .hard_link(&stage, destination_parent, name)
                     .context("No-replace publication failed")?;
                 hook(ExecutePoint::Linked)?;
             }
             Err(error) => return Err(error.context("Published destination disappeared")),
         }
         stage_file.sync_all()?;
+        sync_directory(destination_parent)?;
         sync_directory(destination_dir)?;
         hook(ExecutePoint::Published)?;
         self.connection.execute(
@@ -283,13 +401,15 @@ impl Store {
             [plan],
         )?;
         hook(ExecutePoint::Recorded)?;
-        let mut destination = scanner::open_file(destination_dir, path)?;
+        check_parents(source_dir, &source_parents)?;
+        check_parents(destination_dir, &destination_parents)?;
+        let mut destination = scanner::open_file(destination_parent, name)?;
         ensure!(
             file_identity(&destination)? == file_identity(&stage_file)?,
             "Published identity changed"
         );
         verify(&mut destination, expected)?;
-        let mut final_source = scanner::open_file(source_dir, path)?;
+        let mut final_source = scanner::open_file(source_parent, name)?;
         ensure!(
             source_stamp == scanner::stamp(&final_source)?,
             "Source replaced before baseline commit"
@@ -298,12 +418,20 @@ impl Store {
         self.check_execution_roots(&local, &remote, &local_dir, &remote_dir)?;
         // Baseline and completion are one SQLite transaction. Retain staging until commit.
         let tx = self.connection.transaction()?;
+        for (parent, _, _) in &destination_parents {
+            tx.execute(
+                "INSERT OR REPLACE INTO baseline VALUES (?1,1,0,?2)",
+                params![encode(parent), Vec::<u8>::new()],
+            )?;
+        }
         tx.execute(
             "INSERT INTO baseline VALUES (?1,0,?2,?3)",
             params![encode(path), i64::try_from(expected.size)?, expected.hash],
         )?;
         tx.execute("UPDATE executions SET state='done' WHERE plan=?1", [plan])?;
         hook(ExecutePoint::BeforeCommit)?;
+        check_parents(source_dir, &source_parents)?;
+        check_parents(destination_dir, &destination_parents)?;
         tx.commit()?;
         hook(ExecutePoint::Committed)?;
         // Keep the staging link as a recovery artifact. Cleanup is a separate explicit
@@ -350,6 +478,39 @@ fn expectations(
         Side::Remote => (&node.expected_local, &node.expected_remote),
         Side::Local => (&node.expected_remote, &node.expected_local),
     }
+}
+
+type Parents = Vec<(std::path::PathBuf, cap_std::fs::Dir, Vec<u8>)>;
+
+fn dir_identity(dir: &cap_std::fs::Dir) -> Result<Vec<u8>> {
+    file_identity(&dir.try_clone()?.into_std_file())
+}
+
+fn open_parents(root: &cap_std::fs::Dir, path: &Path) -> Result<Parents> {
+    let mut parents: Parents = Vec::new();
+    let mut prefix = std::path::PathBuf::new();
+    for component in path.parent().context("Missing parent")?.components() {
+        prefix.push(component);
+        let owner = parents.last().map_or(root, |(_, d, _)| d);
+        let directory = owner.open_dir_nofollow(component.as_os_str())?;
+        let identity = dir_identity(&directory)?;
+        parents.push((prefix.clone(), directory, identity));
+    }
+    check_parents(root, &parents)?;
+    Ok(parents)
+}
+
+fn check_parents(root: &cap_std::fs::Dir, parents: &Parents) -> Result<()> {
+    let mut owner = root.try_clone()?;
+    for (path, held, identity) in parents {
+        let named = owner.open_dir_nofollow(path.file_name().context("Missing parent name")?)?;
+        ensure!(
+            dir_identity(&named)? == *identity && dir_identity(held)? == *identity,
+            "Execution parent was replaced"
+        );
+        owner = named;
+    }
+    Ok(())
 }
 
 fn verify(file: &mut std::fs::File, expected: &Entry) -> Result<()> {
@@ -450,6 +611,163 @@ mod tests {
         ExecutePoint::Committed,
     ];
 
+    fn nested_fixture(download: bool, existing: bool) -> Result<(TempDir, Store, i64)> {
+        let dir = TempDir::new()?;
+        let source = dir.path().join(if download { "remote" } else { "local" });
+        let destination = dir.path().join(if download { "local" } else { "remote" });
+        fs::create_dir_all(source.join("docs/notes"))?;
+        fs::create_dir(&destination)?;
+        if existing {
+            fs::create_dir_all(destination.join("docs/notes"))?;
+        }
+        fs::write(source.join("docs/notes/todo.txt"), vec![42; 150_000])?;
+        let mut store = Store::initialize(
+            &dir.path().join("state.db"),
+            &dir.path().join("local"),
+            &dir.path().join("remote"),
+        )?;
+        store.record_scan()?;
+        let plan = store.save_plan()?.id;
+        Ok((dir, store, plan))
+    }
+
+    #[test]
+    fn nested_boundaries_resume_with_existing_and_missing_parents() -> Result<()> {
+        for download in [false, true] {
+            for existing in [false, true] {
+                for point in POINTS
+                    .iter()
+                    .copied()
+                    .chain([ExecutePoint::DirectoryIntent, ExecutePoint::DirectoryReady])
+                {
+                    if existing && point == ExecutePoint::DirectoryIntent {
+                        continue;
+                    }
+                    let (dir, mut store, plan) = nested_fixture(download, existing)?;
+                    let mut injected = false;
+                    assert!(
+                        store
+                            .execute_new_file_with_hook(plan, |current| {
+                                if current == point {
+                                    injected = true;
+                                    anyhow::bail!("Injected failure");
+                                }
+                                Ok(())
+                            })
+                            .is_err()
+                    );
+                    assert!(injected, "{point:?}");
+                    drop(store);
+                    let mut store = Store::open(&dir.path().join("state.db"))?;
+                    store.execute_new_file(plan)?;
+                    assert_eq!(
+                        fs::read(dir.path().join("local/docs/notes/todo.txt"))?,
+                        fs::read(dir.path().join("remote/docs/notes/todo.txt"))?
+                    );
+                    assert_eq!(store.record_scan()?, (3, 3));
+                    assert!(
+                        store
+                            .operation_graph()?
+                            .nodes
+                            .iter()
+                            .all(|n| n.operation == Operation::CommitBaseline)
+                    );
+                    store.cleanup_execution(plan)?;
+                    store.execute_new_file(plan)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_replacements_and_unclaimed_directories_preserve_baseline() -> Result<()> {
+        for download in [false, true] {
+            for mutation in 0..6 {
+                let (dir, mut store, plan) = nested_fixture(download, false)?;
+                let source = dir.path().join(if download { "remote" } else { "local" });
+                let destination = dir.path().join(if download { "local" } else { "remote" });
+                let boundary = if mutation == 0 || mutation == 5 {
+                    ExecutePoint::UnclaimedDirectory
+                } else {
+                    ExecutePoint::Staged
+                };
+                let mut injected = false;
+                assert!(
+                    store
+                        .execute_new_file_with_hook(plan, |point| {
+                            if point != boundary {
+                                return Ok(());
+                            }
+                            injected = true;
+                            if mutation == 0 {
+                                anyhow::bail!("Unclaimed mkdir");
+                            }
+                            let root = if mutation == 1 { &source } else { &destination };
+                            fs::rename(root.join("docs"), root.join("preserved"))?;
+                            if mutation == 3 {
+                                std::os::unix::fs::symlink(
+                                    root.join("preserved"),
+                                    root.join("docs"),
+                                )?;
+                            } else {
+                                fs::create_dir_all(root.join("docs/notes"))?;
+                            }
+                            if mutation == 4 {
+                                anyhow::bail!("Restart before detection");
+                            }
+                            Ok(())
+                        })
+                        .is_err()
+                );
+                assert!(injected);
+                drop(store);
+                let mut store = Store::open(&dir.path().join("state.db"))?;
+                assert!(store.execute_new_file(plan).is_err());
+                assert_eq!(
+                    store
+                        .connection
+                        .query_row("SELECT COUNT(*) FROM baseline", [], |r| r.get::<_, i64>(0))?,
+                    0
+                );
+                assert!(!destination.join("docs/notes/todo.txt").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_process_exit_recovers_or_preserves_unclaimed_parent() -> Result<()> {
+        for download in [false, true] {
+            for index in (0..POINTS.len()).chain(POINTS.len() + 1..POINTS.len() + 4) {
+                let (dir, store, plan) = nested_fixture(download, false)?;
+                drop(store);
+                let status = Command::new(std::env::current_exe()?)
+                    .args(["--exact", "executor::tests::interrupted_execution_child"])
+                    .env("TWINTREE_EXECUTION_DB", dir.path().join("state.db"))
+                    .env("TWINTREE_EXECUTION_POINT", index.to_string())
+                    .status()?;
+                assert_eq!(status.code(), Some(74));
+                let mut store = Store::open(&dir.path().join("state.db"))?;
+                if index == POINTS.len() + 2 {
+                    assert!(store.execute_new_file(plan).is_err());
+                    assert_eq!(
+                        store
+                            .connection
+                            .query_row("SELECT COUNT(*) FROM baseline", [], |r| r
+                                .get::<_, i64>(0))?,
+                        0
+                    );
+                } else {
+                    store.execute_new_file(plan)?;
+                    assert_eq!(store.execution_state(plan)?, "done");
+                    assert_eq!(store.record_scan()?, (3, 3));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fixture() -> Result<(TempDir, Store, i64)> {
         fixture_direction(false)
     }
@@ -545,10 +863,15 @@ mod tests {
             return Ok(());
         };
         let point: usize = std::env::var("TWINTREE_EXECUTION_POINT")?.parse()?;
-        let target = if point == POINTS.len() {
-            ExecutePoint::UnclaimedStage
-        } else {
+        let target = if point < POINTS.len() {
             POINTS[point]
+        } else {
+            [
+                ExecutePoint::UnclaimedStage,
+                ExecutePoint::DirectoryIntent,
+                ExecutePoint::UnclaimedDirectory,
+                ExecutePoint::DirectoryReady,
+            ][point - POINTS.len()]
         };
         let mut store = Store::open(Path::new(&database))?;
         store.execute_new_file_with_hook(1, |current| {
@@ -698,7 +1021,6 @@ mod tests {
             match mode {
                 0 => {
                     fs::create_dir(local.join("folder"))?;
-                    fs::rename(local.join("file"), local.join("folder/file"))?;
                 }
                 1 => fs::write(remote.join("file"), b"different")?,
                 _ => fs::write(local.join("second"), b"second")?,
@@ -768,12 +1090,44 @@ mod tests {
     }
 
     #[test]
+    fn version_six_migration_resumes_upload_and_download() -> Result<()> {
+        for download in [false, true] {
+            let (dir, mut store, plan) = fixture_direction(download)?;
+            assert!(
+                store
+                    .execute_new_file_with_hook(plan, |point| {
+                        if point == ExecutePoint::Staged {
+                            anyhow::bail!("Stop before publication");
+                        }
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            store
+                .connection
+                .execute_batch("DROP TABLE execution_directories; PRAGMA user_version=6;")?;
+            drop(store);
+            let mut store = Store::open(&dir.path().join("state.db"))?;
+            assert_eq!(
+                store
+                    .connection
+                    .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                7
+            );
+            store.execute_new_file(plan)?;
+            assert_completed(&dir, &mut store, plan)?;
+            store.cleanup_execution(plan)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn version_three_migration_keeps_saved_plan() -> Result<()> {
         let (dir, store, plan) = fixture()?;
         let before = store.load_plan(plan)?.graph.to_json()?;
         store
             .connection
-            .execute_batch("DROP TABLE cleanups; DROP TABLE executions; PRAGMA user_version=3;")?;
+            .execute_batch("DROP TABLE execution_directories; DROP TABLE cleanups; DROP TABLE executions; PRAGMA user_version=3;")?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;
         assert_eq!(store.load_plan(plan)?.graph.to_json()?, before);
@@ -795,7 +1149,7 @@ mod tests {
             })
             .unwrap_err();
         store.connection.execute_batch(
-            "ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
+            "DROP TABLE execution_directories; ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
         )?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;
@@ -818,7 +1172,7 @@ mod tests {
             })
             .unwrap_err();
         store.connection.execute_batch(
-            "ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
+            "DROP TABLE execution_directories; ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=5;",
         )?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;

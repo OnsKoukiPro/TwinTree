@@ -14,14 +14,24 @@ use std::path::Path;
 
 pub(crate) fn migrate(connection: &mut Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 7 {
+        return Ok(());
+    }
     if version == 6 {
+        let tx = connection.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE execution_directories (
+            plan INTEGER NOT NULL REFERENCES executions(plan), path BLOB NOT NULL,
+            identity BLOB, PRIMARY KEY(plan,path)); PRAGMA user_version=7;",
+        )?;
+        tx.commit()?;
         return Ok(());
     }
     if version == 5 {
         let tx = connection.transaction()?;
         tx.execute_batch("ALTER TABLE executions ADD COLUMN destination TEXT NOT NULL DEFAULT 'remote' CHECK(destination IN ('local','remote')); PRAGMA user_version=6;")?;
         tx.commit()?;
-        return Ok(());
+        return migrate(connection);
     }
     ensure!(version == 4, "Unsupported cleanup database version");
     let tx = connection.transaction()?;
@@ -582,7 +592,7 @@ mod tests {
         let (dir, store, plan) = fixture()?;
         store
             .connection
-            .execute_batch("DROP TABLE cleanups; ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=4;")?;
+            .execute_batch("DROP TABLE execution_directories; DROP TABLE cleanups; ALTER TABLE executions DROP COLUMN destination; PRAGMA user_version=4;")?;
         drop(store);
         let mut store = Store::open(&dir.path().join("state.db"))?;
         assert_eq!(store.execution_state(plan)?, "done");

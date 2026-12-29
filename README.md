@@ -6,7 +6,7 @@ Two folders change independently. Which version belongs where—and what should 
 
 TwinTree is a **Rust filesystem tracker, reconciliation planner, and experimental file executor**. It combines content hashing, persistent observations, three-way conflict rules, and an operation dependency graph: the decision-making layer of a sync engine.
 
-**Experimental prototype.** Both roots are local directories; one stands in for a remote replica. Tracking and planning remain read-only. On Unix, `execute-new-file ID` explicitly copies one new top-level file in either direction, without replacing an existing destination. The diagrams show the original tracking and planning pipeline; the executor scope is described below.
+**Experimental prototype.** Both roots are local directories; one stands in for a remote replica. Tracking and planning remain read-only. On Unix, `execute-new-file ID` explicitly copies one new file in either direction, without replacing an existing destination. The diagrams show the original tracking and planning pipeline; the executor scope is described below.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg?v=r2"><img src=".github/assets/pipeline-light.svg?v=r2" alt="Scan and hash both roots, commit observations to SQLite, reconcile with the baseline, preview an operation dependency graph." width="100%"></picture>
 
@@ -56,7 +56,7 @@ Add or edit files in either directory, then run `scan` again. The first scan rep
 | `save-plan` | Save a non-executable plan from the last complete scan |
 | `show-plan ID` | Reload saved operations, dependencies, and expected states as JSON |
 | `validate-plan ID` | Reject changed baseline, changed roots, or changed filesystem contents |
-| `execute-new-file ID` | Execute or resume one new top-level file in either direction on Unix |
+| `execute-new-file ID` | Execute or resume one new file in either direction on Unix |
 | `show-execution ID` | Inspect durable state: `intent`, `staged`, `published`, or `done` |
 | `cleanup-execution ID` | Remove a completed execution's staging link, or resume interrupted cleanup on Unix |
 | `show-cleanup ID` | Inspect cleanup state: `intent`, `ready`, `deleting`, or `done` |
@@ -68,7 +68,7 @@ cargo run --locked -- --database ./metadata/state.sqlite init --local ./device -
 cargo run --locked -- --database ./metadata/state.sqlite scan
 ```
 
-Native paths preserve Unix bytes or Windows UTF-16, including filenames that are not valid UTF-8. Keep a database on the operating system that created it. Database format 6 records the destination side alongside the execution and cleanup journals. Existing executions retain their remote destination. Opening a version 2, 3, 4, or 5 database automatically applies the required transactional migrations, preserving observations, saved plans, and executions. Version 1 databases need a fresh initialization.
+Native paths preserve Unix bytes or Windows UTF-16, including filenames that are not valid UTF-8. Keep a database on the operating system that created it. Database format 7 adds journaled parent-directory identities to the execution and cleanup journals. Migrations preserve recorded execution directions; executions older than format 6 default to a remote destination. Opening a version 2, 3, 4, 5, or 6 database automatically applies the required transactional migrations, preserving observations, saved plans, and executions. Version 1 databases need a fresh initialization.
 
 Saving uses recorded observations, so a saved plan can already be stale. Validation checks live contents without publishing a scan or advancing the baseline. It is a point-in-time check, not an atomic snapshot or permission to skip future execution checks. Operation identity is the pair `(plan_id, node_id)`. The JSON `executable: false` field still denotes a preview, not general executor support. Only the explicit `execute-new-file` command accepts the narrow operation sequence described below. Saved plans are retained indefinitely; storage grows with saved graphs and input snapshots.
 
@@ -77,7 +77,7 @@ Saving uses recorded observations, so a saved plan can already be stale. Validat
 <details>
 <summary><b>Execute one new file on Unix</b></summary>
 
-Start with empty registered roots. Add exactly one regular file directly inside either root. A local-only file uploads; a remote-only file downloads. The same command selects the direction from the saved plan. Then run:
+Start with empty registered roots. Add exactly one regular file inside either root, optionally under nested directories. A local-only file uploads; a remote-only file downloads. The same command selects the direction from the saved plan. Then run:
 
 ```sh
 cargo run --locked -- scan
@@ -92,7 +92,7 @@ Use the actual saved plan ID. Repeat `execute-new-file ID` after an interrupted 
 
 The journal records intent before staging. A private staging file is created on the destination filesystem, copied through a 64 KiB buffer, hashed, and flushed. Publication creates a hard link that fails if the destination exists. The executor flushes the directory before recording publication. Recovery recognizes an already-published file only when its inode identity matches the staging file. Source changes, replaced roots, unexpected destinations, changed artifacts, or content mismatches stop execution without advancing the baseline.
 
-This command accepts only a three-node graph: stage a new file on the destination side, publish it, then commit its baseline. Nested paths, directories, overwrites, deletions, conflicts, and multi-file plans are rejected before journaling. Existing directory assumptions are not executed. Unix filesystems must support hard links and directory `fsync`; copied files use mode `0600`. Native Windows execution remains future work.
+This command accepts one new file plus its ancestor directory operations. Missing parents are created in dependency order. Parent handles use no-follow traversal; journaled destination identities reject replacements across restarts. Parent baselines and file completion commit together. Overwrites, deletions, conflicts, unrelated paths, and multi-file plans are rejected before journaling. A crash after directory creation but before its identity is recorded leaves an unclaimed directory: recovery stops and preserves it for inspection. Directory creation uses the process umask. Other processes must not replace newly created directories during the mkdir-to-identity interval. Unix filesystems must support hard links and directory `fsync`; copied files use mode `0600`. Native Windows execution remains future work.
 
 Staging links named `.twintree-stage-PLAN-NODE` remain in the destination root as recovery artifacts until explicit cleanup. Store scans and saved-plan validation exclude only journal-owned artifact identities. The standalone collecting `scan()` API includes these artifacts. Replaced artifacts fail scans rather than hiding unrelated content. Retained links can keep file data allocated after the destination name is removed.
 
@@ -146,7 +146,7 @@ The stress example creates temporary empty files, verifies initial and repeated 
 
 Scan ingestion and CLI change reports stream through SQLite. Traversal retains handles in proportion to directory depth, uses a 64 KiB hash buffer, and configures an 8 MiB SQLite cache target. This is not a total process memory limit. Planning, saved-plan validation, and the collecting library APIs still use memory proportional to entry count.
 
-Tests cover restart persistence, transaction rollback, root replacement, deterministic file and directory mutations, locking, conflict rules, and graph ordering. Saved-plan tests cover migration, stale inputs, native paths, failed save boundaries, and process exit before commit. Executor tests cover both upload and download directions. They interrupt partial copies, publication, and baseline transactions, then reopen the database and resume. Separate child processes terminate without running destructors at each named execution boundary. Mutation tests cover changed sources, destination races, replaced roots, and staging collisions. Fault hooks inject errors without timing sleeps. Unix tests include symlinks, FIFOs, native filenames, and inaccessible directories. Windows access-denial tests use temporary ACLs.
+Tests cover restart persistence, transaction rollback, root replacement, deterministic file and directory mutations, locking, conflict rules, and graph ordering. Saved-plan tests cover migration, stale inputs, native paths, failed save boundaries, and process exit before commit. Executor tests cover both upload and download directions, nested paths with existing and missing parents, parent replacement and symlink races, unclaimed directories, and format-6 recovery. They interrupt partial copies, publication, and baseline transactions, then reopen the database and resume. Separate child processes terminate without running destructors at each named execution boundary. Mutation tests cover changed sources, destination races, replaced roots, and staging collisions. Fault hooks inject errors without timing sleeps. Unix tests include symlinks, FIFOs, native filenames, and inaccessible directories. Windows access-denial tests use temporary ACLs.
 
 Cleanup tests cover both destination roots and interrupt quarantine, unlink, directory flushes, and journal completion using both injected errors and abrupt child-process exits. They cover repeated recovery, unclaimed directories, foreign replacements, changed permissions, unexpected children, format-4 migration, format-5 migration with an interrupted cleanup, and reclaiming the last staging link after destination deletion.
 
@@ -159,6 +159,6 @@ The [CI workflow](.github/workflows/ci.yml) runs formatting, Clippy, and tests o
 
 Filesystem traversal is not an atomic snapshot. A completed child can change before the whole scan finishes. Root parent paths must be trusted. Mount changes, inode reuse, restored timestamps, and filesystem behavior limit mutation detection. Unsupported Windows file-ID queries fail the scan. Deep trees can exhaust handles; such failures publish neither observation.
 
-Next steps include Windows directory durability, nested paths, and broader graph execution. Cleanup currently retains an empty private directory per execution. Overwrites and deletions need recovery guarantees before implementation. HTTP remote services, filesystem watchers, conflict resolution commands, and million-file performance validation remain future work.
+Next steps include Windows directory durability and broader graph execution. Cleanup currently retains an empty private directory per execution. Overwrites and deletions need recovery guarantees before implementation. HTTP remote services, filesystem watchers, conflict resolution commands, and million-file performance validation remain future work.
 
 </details>

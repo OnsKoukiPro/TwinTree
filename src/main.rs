@@ -39,7 +39,7 @@ enum Command {
     ValidatePlan {
         id: i64,
     },
-    /// Execute or resume one new top-level file in either direction (Unix only).
+    /// Execute or resume one new file in either direction (Unix only).
     ExecuteNewFile {
         id: i64,
     },

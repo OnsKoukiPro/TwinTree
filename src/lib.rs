@@ -141,8 +141,8 @@ impl Store {
         let application: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            application == 1415006034 && matches!(version, 2..=6),
-            "Unsupported database format; supported versions are 2 through 6. Initialize a new database."
+            application == 1415006034 && matches!(version, 2..=7),
+            "Unsupported database format; supported versions are 2 through 7. Initialize a new database."
         );
         let platform: String =
             connection.query_row("SELECT platform FROM format", [], |r| r.get(0))?;
