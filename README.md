@@ -1,14 +1,21 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg?v=r2"><img src=".github/assets/banner-light.svg?v=r2" alt="TwinTree: two trees, one next move. Rust filesystem tracking and reconciliation planning." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg?v=r4"><img src=".github/assets/banner-light.svg?v=r4" alt="TwinTree: Rust filesystem tracking, reconciliation planning, and journaled single-file execution." width="100%"></picture>
 
-**Two folders. Independent changes. A careful plan to bring them together.**
+**Rust filesystem synchronization prototype with SQLite state and crash recovery.**
 
-TwinTree is a Rust project for learning how sync engines work: detect changes, spot conflicts, order operations, and recover after interruption.
+TwinTree implements change tracking, three-way reconciliation, dependency planning, and journaled single-file execution.
 
-The "cloud" is another local folder. There is no network service yet.
+Both replicas are local directories. The remote backend is a filesystem stand-in; network synchronization is not implemented.
 
-[Try it](#try-it) | [What works](#what-works-today) | [How it works](#how-it-works) | [Under the hood](#under-the-hood)
+[Usage](#try-it) | [Capabilities](#what-works-today) | [Architecture](#how-it-works) | [Reference](#under-the-hood)
 
-## What works today
+<a id="what-works-today"></a>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/scope-title-dark.svg?v=r4"><img src=".github/assets/scope-title-light.svg?v=r4" alt="01 / Capabilities: Implementation status." width="100%"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/scope-dark.svg?v=r4"><img src=".github/assets/scope-light.svg?v=r4" alt="Track changes and plan on Windows and Unix. Execute one new file, including parent folders, on Unix. Multiple files, overwrites, deletions, Windows execution, and cloud services remain future work." width="100%"></picture>
+
+<details>
+<summary><b>Current capabilities in plain text</b></summary>
 
 | Capability | Current scope |
 |---|---|
@@ -20,13 +27,20 @@ The "cloud" is another local folder. There is no network service yet.
 | Recover and clean up | Resume journaled work; explicitly remove staging links afterward |
 | Still ahead | Multiple-file execution, overwrites, deletions, Windows execution, and real cloud services |
 
+</details>
+
 > **Experimental prototype.** Tracking and planning do not change your files. Copying requires an explicit execution command. Filesystem scans are not atomic snapshots; see the safety limits below.
 
-## Try it
+<a id="try-it"></a>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/try-title-dark.svg?v=r4"><img src=".github/assets/try-title-light.svg?v=r4" alt="02 / Usage: CLI workflow." width="100%"></picture>
+
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/cli-flow-dark.svg?v=r4"><img src=".github/assets/cli-flow-light.svg?v=r4" alt="CLI workflow: initialize roots, scan both replicas, save a dependency graph, validate saved inputs, execute one new file on Unix, and explicitly clean up staging." width="100%"></picture>
 
 You need Rust with edition 2024 support and a C compiler. SQLite is bundled and built from source.
 
-### 1. Give TwinTree two folders
+### 1. Initialize filesystem roots
 
 Run from the repository root:
 
@@ -35,12 +49,9 @@ mkdir device cloud
 cargo run --locked -- init --local ./device --remote-dir ./cloud
 ```
 
-```text
-device/                 cloud/
-  Your local files        A second folder acting as the remote side
-```
+`device/` is the local root. `cloud/` is the filesystem remote stand-in.
 
-### 2. Add a file and see the plan
+### 2. Capture changes and preview operations
 
 Create `hello.txt` inside `device`, using your editor. Then run:
 
@@ -50,17 +61,22 @@ cargo run --locked -- status
 cargo run --locked -- plan
 ```
 
-| Command | What you learn |
+<details>
+<summary><b>Observation and preview command reference</b></summary>
+
+| Command | Recorded result |
 |---|---|
 | `scan` | What both folders contain now; publishes both observations together |
 | `status` | What changed between the latest two completed scans |
 | `plan` | What TwinTree proposes doing to reconcile both folders |
 
+</details>
+
 `status` reads recorded scans. Run `scan` again to see fresh edits.
 
-### 3. Copy that file on Unix
+### 3. Validate and execute a saved plan (Unix)
 
-Keep this first example to one new file. Nested folders are supported too.
+The executor accepts one new file per plan, including missing ancestor directories.
 
 ```sh
 cargo run --locked -- save-plan
@@ -72,16 +88,11 @@ cargo run --locked -- scan
 
 Use the ID printed by `save-plan` in place of `1`.
 
-```text
-Before                       After
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/first-sync-dark.svg?v=r4"><img src=".github/assets/first-sync-light.svg?v=r4" alt="Before execution: device/hello.txt exists and cloud is empty. After execution: both folders contain hello.txt. Put the source in cloud to try a download." width="100%"></picture>
 
-device/     cloud/           device/     cloud/
-  hello.txt   (empty)          hello.txt   hello.txt
-```
+For downloads, create the source in `cloud`. The saved plan determines the transfer direction.
 
-Put the file in `cloud` instead to try a download. The saved plan determines the direction.
-
-**Interrupted?** Repeat `execute-new-file ID`. Recovery resumes recorded work when its identity checks pass. Unclaimed or replaced artifacts stop recovery for inspection.
+**Recovery:** Repeat `execute-new-file ID`. Recovery resumes recorded work when its identity checks pass. Unclaimed or replaced artifacts stop recovery for inspection.
 
 Once execution is done, remove its staging link:
 
@@ -91,13 +102,20 @@ cargo run --locked -- cleanup-execution 1
 
 Windows supports tracking and planning. Execution and cleanup reject Windows requests before writing anything.
 
-## How it works
+<a id="how-it-works"></a>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg?v=r2"><img src=".github/assets/pipeline-light.svg?v=r2" alt="Scan and hash both roots, commit observations to SQLite, reconcile with the baseline, preview an operation dependency graph." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/how-title-dark.svg?v=r4"><img src=".github/assets/how-title-light.svg?v=r4" alt="03 / Architecture: State and operation flow." width="100%"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/architecture-dark.svg?v=r4"><img src=".github/assets/architecture-light.svg?v=r4" alt="Two filesystem roots, scanner and SQLite persistence, reconciler and dependency planner, Unix executor, and explicit journaled cleanup. Both roots are local." width="100%"></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg?v=r4"><img src=".github/assets/pipeline-light.svg?v=r4" alt="Scan and hash both roots, commit observations to SQLite, reconcile with the baseline, preview an operation dependency graph." width="100%"></picture>
 
 This diagram shows tracking and planning. Copying is a separate, explicit step.
 
-| Step | Plain meaning |
+<details>
+<summary><b>Pipeline stages</b></summary>
+
+| Step | Operation |
 |---|---|
 | Observe | Walk both folders and hash file contents with BLAKE3 |
 | Record | Save both observations together, or save neither if a scan fails |
@@ -105,11 +123,17 @@ This diagram shows tracking and planning. Copying is a separate, explicit step.
 | Plan | Order operations so a parent folder comes before its children |
 | Execute | Copy one eligible new file and record the result |
 
-### Why a third state matters
+</details>
 
-TwinTree keeps a **baseline**: what both sides previously agreed on. Without it, two different files do not tell you who changed what.
+### Operation dependencies
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/reconcile-dark.svg?v=r2"><img src=".github/assets/reconcile-light.svg?v=r2" alt="Three-way rule examples: local-only edits upload, remote-only edits download, concurrent edits conflict. The executor can advance the baseline for one verified new file." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/dependencies-dark.svg?v=r5"><img src=".github/assets/dependencies-light.svg?v=r5" alt="Nested upload dependency graph: create docs, create docs/notes, then upload todo.txt. Existing parents are validated. Unix execution supports one new file and its ancestor directories." width="100%"></picture>
+
+### Three-way reconciliation
+
+The reconciler compares local and remote observations against a **baseline** of previously verified agreement.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/reconcile-dark.svg?v=r4"><img src=".github/assets/reconcile-light.svg?v=r4" alt="Three-way rule examples: local-only edits upload, remote-only edits download, concurrent edits conflict. The executor can advance the baseline for one verified new file." width="100%"></picture>
 
 | Since the last agreement | Planner decision |
 |---|---|
@@ -122,24 +146,26 @@ These are **planning decisions**. The executor currently accepts only one new fi
 
 The baseline starts empty. Planning never advances it. Successful execution records agreement for the verified file and its parents.
 
-### What happens if copying stops?
+### Execution states and restart recovery
 
-```mermaid
-flowchart LR
-    A[Record intent] --> B[Copy into staging file]
-    B --> C[Check hash and flush]
-    C --> D[Publish without replacing a file]
-    D --> E[Commit baseline and completion]
-    E --> F[Explicit cleanup]
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/recovery-dark.svg?v=r4"><img src=".github/assets/recovery-light.svg?v=r4" alt="Record intent; copy into staging; check hash and flush; publish without replacement; commit baseline and completion; explicitly clean up. Repeat execution to resume only when identity checks pass." width="100%"></picture>
 
-The journal remembers progress. Recovery checks file and directory identities before continuing. Publication never overwrites an existing destination.
+The execution journal persists progress. Recovery checks file and directory identities before continuing. Publication never overwrites an existing destination.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/safety-dark.svg?v=r2"><img src=".github/assets/safety-light.svg?v=r2" alt="Validate identities, stage observations, publish both together. Scan errors roll back both observations." width="100%"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/safety-dark.svg?v=r4"><img src=".github/assets/safety-light.svg?v=r4" alt="Validate identities, stage observations, publish both together. Scan errors roll back both observations." width="100%"></picture>
 
-### Checks that protect recorded state
+### Staging cleanup
 
-| Check | Why it matters |
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/cleanup-flow-dark.svg?v=r5"><img src=".github/assets/cleanup-flow-light.svg?v=r5" alt="Cleanup journal: intent, ready, deleting, done. Quarantine and verify the staging link before journaled deletion. Preserve the published file and baseline; retain the empty private directory." width="100%"></picture>
+
+### Filesystem and transaction safeguards
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/checks-dark.svg?v=r4"><img src=".github/assets/checks-light.svg?v=r4" alt="Root identities, handle-relative traversal, BLAKE3 and metadata checks, database process lock, atomic observations, and journal identity checks. Checks do not provide an atomic filesystem snapshot." width="100%"></picture>
+
+<details>
+<summary><b>Safety checks in plain text</b></summary>
+
+| Check | Purpose |
 |---|---|
 | Registered root identities | Detect replacing a registered folder |
 | Database process lock | Keep two TwinTree processes from changing the same database together |
@@ -147,9 +173,17 @@ The journal remembers progress. Recovery checks file and directory identities be
 | Before/after file checks | Detect visible identity or metadata changes during hashing |
 | Atomic observation transaction | A failed scan publishes neither side |
 
-## Under the hood
+</details>
 
-The essentials are above. Expand a section for commands, implementation details, or known limits.
+### Scan resource usage
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/resources-dark.svg?v=r5"><img src=".github/assets/resources-light.svg?v=r5" alt="Scanning streams entries through SQLite. Handles scale with depth; hash buffer is 64 KiB; SQLite cache target is 8 MiB. Planning and validation memory scale with entry count. Million-file testing remains pending." width="100%"></picture>
+
+<a id="under-the-hood"></a>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/details-title-dark.svg?v=r4"><img src=".github/assets/details-title-light.svg?v=r4" alt="04 / Reference: Implementation reference." width="100%"></picture>
+
+Expand the sections below for command syntax, implementation guarantees, and platform limitations.
 
 <details>
 <summary><b>Command reference and database location</b></summary>
