@@ -10,15 +10,16 @@
 
 ## Usage
 
-Requires Rust with edition 2024 support and a C compiler. SQLite is bundled.
-Run from the repository root with two new directories:
+**Requirements:** Rust with edition 2024 support and a C compiler. SQLite is bundled.
+
+**1. Initialize** — run from the repository root with two empty directories:
 
 ```sh
 mkdir device cloud
 cargo run --locked -- init --local ./device --remote-dir ./cloud
 ```
 
-Create `device/hello.txt` in your editor, then inspect the proposed transfer:
+**2. Preview** — create `device/hello.txt` in your editor, then run:
 
 ```sh
 cargo run --locked -- scan
@@ -26,18 +27,31 @@ cargo run --locked -- status
 cargo run --locked -- plan
 ```
 
-**Unix: execute one new file.** Replace `1` with the ID printed by `save-plan`:
+These commands record changes and preview operations. They do not copy files.
+
+**3. Transfer (Unix only)** — save the plan, then use its printed ID in place of `1`:
 
 ```sh
 cargo run --locked -- save-plan
+cargo run --locked -- show-plan 1
 cargo run --locked -- validate-plan 1
 cargo run --locked -- execute-new-file 1
 cargo run --locked -- cleanup-execution 1
+cargo run --locked -- scan
+cargo run --locked -- status
 ```
 
-The file now exists in both roots. Create the source in `cloud/` to test a download.
+**Result:** `cloud/hello.txt` matches `device/hello.txt`. The refreshed status reports the destination file as added.
+For a download demo, start with a fresh setup and create `cloud/hello.txt` instead in step 2.
+
+<details>
+<summary>Interrupted execution or stale status?</summary>
+
 Repeat `execute-new-file ID` after interruption; recovery continues only when identity checks pass.
-`status` reads recorded observations: run `scan` again after edits or execution.
+Repeat `cleanup-execution ID` if cleanup was interrupted.
+`status` reads the last completed scan. Run `scan` after changing files or executing a plan.
+
+</details>
 
 > **Experimental.** Both roots are local; `cloud/` simulates a remote service. Execution accepts one new file and its parent directories on Unix. Scans are not atomic snapshots. Replaced or unclaimed artifacts stop recovery for inspection.
 
